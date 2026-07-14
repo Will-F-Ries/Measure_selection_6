@@ -461,6 +461,41 @@ body {
     margin-bottom: 8px;
   }
 
+
+  .assignment-dashboard-header {
+    padding: 10px 14px;
+    border-bottom: 1px solid #d0dce8;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: white;
+    flex-shrink: 0;
+  }
+
+  .assignment-dashboard-title {
+    font-size: 0.78rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: #8aa0b0;
+  }
+
+  .back-button {
+    padding: 7px 11px;
+    background: white;
+    color: #1187a7;
+    border: 1px solid #1187a7;
+    border-radius: 6px;
+    font-family: system-ui, sans-serif;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .back-button:hover { background: #eef7fa; }
+
 </style>
 </head>
 
@@ -526,6 +561,10 @@ body {
 </div>
 
 <div id="assignment-dashboard" class="assignment-dashboard hidden">
+  <div class="assignment-dashboard-header">
+    <div class="assignment-dashboard-title">Assignment workflow</div>
+    <button class="back-button" type="button" onclick="goBackToRefinement()">Back to selected measures</button>
+  </div>
   <div id="assignment-tabs" class="assignment-tabs"></div>
   <div class="assignment-body">
     <div id="assignment-list-panel" class="assignment-list-panel"></div>
@@ -563,6 +602,40 @@ var CONFIG = {
   REACH_PROBLEM_TOKEN: "",
   SELECTED_MEASURES_TOKEN: "",
   MEASURE_STATUS_TOKEN: "",
+
+  // Session table used to keep the active reach and assignment group alive
+  // even when the map selection changes while the user edits dikes/groynes/barriers.
+  ASSIGNMENT_SESSION_TABLE_URL: "https://iwah-public.boku.ac.at/server/rest/services/Hosted/Measure_Assignment_Session/FeatureServer/0",
+  ASSIGNMENT_SESSION_TOKEN: "",
+  DEFAULT_SESSION_ID: "default",
+  FIELD_SESSION_ID: "session_id",
+  FIELD_SESSION_ACTIVE_REACH_ID: "active_reach_id",
+  FIELD_SESSION_ACTIVE_ASSIGNMENT_GROUP: "active_assignment_group",
+  FIELD_SESSION_ACTIVE_ASSIGNMENT_TARGET: "active_assignment_target",
+  FIELD_SESSION_ACTIVE_GEOMETRY_TYPE: "active_geometry_type",
+  FIELD_SESSION_WORKFLOW_STATUS: "workflow_status",
+  FIELD_SESSION_UPDATED_AT: "updated_at",
+  FIELD_SESSION_ACTIVE_EDIT_TOOL: "active_edit_tool",
+  FIELD_SESSION_ACTIVE_MEASURE_IDS: "active_measure_ids",
+  FIELD_SESSION_ACTIVE_MEASURE_COUNT: "active_measure_count",
+
+  // Dam/barrier point layer used for automatic assignment of selected
+  // dam/barrier measures D4A_001-D4A_014, D4A_027-D4A_038 and D4A_052-D4A_057.
+  DAM_MEASURES_LAYER_URL: "https://iwah-public.boku.ac.at/server/rest/services/Hosted/Dam_Measures_Updated/FeatureServer/0",
+  DAM_MEASURES_TOKEN: "",
+  DAM_MEASURES_LAYER_NAME: "Dam_Measures_Updated",
+  // For automatic dam/barrier assignment, prefer the downstream/start barrier,
+  // then a barrier inside the reach. Do not fall back to D4A_ID_END, because
+  // reaches are digitised downstream → upstream and END represents the upstream end.
+  FIELD_DAM_REACH_ID_START: "D4A_ID_START",
+  FIELD_DAM_REACH_ID_MIDDLE: "D4A_ID_MIDDLE",
+  FIELD_DAM_REACH_ID_END: "D4A_ID_END",
+  AUTO_ASSIGN_DAM_MEASURES_TO_BARRIER_LAYER: true,
+
+  // true = keep the dam/barrier layer synchronized with the current selection.
+  // Selected dam/barrier measures become 1; unselected dam/barrier measures
+  // in the same measure set become 0 on the matched barrier feature.
+  RESET_UNSELECTED_DAM_MEASURE_FIELDS_TO_ZERO: true,
 
   UPDATE_ONLY_CURRENT_REACH: true,
   USE_EXISTING_SELECTION_IF_AVAILABLE: true,
@@ -3533,6 +3606,8 @@ var suggestedMeasureIds = [];
 var unfilteredSuggestedMeasureIds = [];
 var measureStatusLayerInfoCache = null;
 var selectedMeasuresTableInfoCache = null;
+var assignmentSessionTableInfoCache = null;
+var damMeasuresLayerInfoCache = null;
 var activeProblemIds = [];
 var activeProblemDetails = [];
 var reachProblemAttributes = null;
@@ -3540,6 +3615,9 @@ var currentReachIsImpounded = null;
 var currentReachHasBarrierContext = null;
 var assignmentRecords = [];
 var activeAssignmentGroup = null;
+var currentReachId = null;
+var currentReachLoadedFromSession = false;
+var activeAssignmentSessionAttributes = null;
 
 /* ------------------------------------------------------------------
    INITIALISE
@@ -3548,15 +3626,21 @@ var activeAssignmentGroup = null;
 initialise();
 
 async function initialise() {
+  currentReachId = null;
+  currentReachLoadedFromSession = false;
+  activeAssignmentSessionAttributes = null;
+
   showCurrentReach();
 
-  var reachId = getReachIdFromUrl();
+  var reachId = await resolveReachIdForInitialise();
 
   if (!reachId) {
-    setStatus("No reach_id was found in the URL. Open this page with ?reach_id=YOUR_REACH_ID.", "error");
-    setEmptyMeasureList("No reach selected.");
+    setStatus("No active reach was found. Click a reach on the map/list to start the measure workflow.", "");
+    setEmptyMeasureList("No active reach selected.");
     return;
   }
+
+  showCurrentReach();
 
   if (!isUrlConfigured(CONFIG.REACH_PROBLEM_LAYER_URL)) {
     setStatus("REACH_PROBLEM_LAYER_URL has not been configured in the script.", "error");
@@ -3575,20 +3659,38 @@ async function initialise() {
 
     reachProblemAttributes = await queryReachProblemAttributes(reachId);
     currentReachIsImpounded = getReachImpoundmentStatus(reachProblemAttributes);
-    currentReachHasBarrierContext = getBarrierContextFromUrl();
+    currentReachHasBarrierContext = getReachBarrierContextStatus(reachProblemAttributes);
 
     activeProblemIds = getActiveProblemIdsFromAttributes(reachProblemAttributes);
     activeProblemDetails = getProblemDetails(activeProblemIds);
     unfilteredSuggestedMeasureIds = getSuggestedMeasureIds(activeProblemIds);
     suggestedMeasureIds = [];
     selected = {};
+    assignmentRecords = [];
+    activeAssignmentGroup = null;
 
     prefillContextQuestions();
     updateProblemDisplay();
     setEmptyMeasureList("Answer the context questions above to display the refined suggested measures.");
     updateSelectedList();
 
-    setStatus("Loaded " + activeProblemIds.length + " active problem field(s) for reach " + reachId + ". Answer the context questions to filter the suggested measures.", "success");
+    // Only write the active reach into the session table when a real reach_id was
+    // supplied by Experience Builder. If the Embed URL later reloads as reach_id=,
+    // keep the previously stored active_reach_id instead of overwriting it with blank.
+    if (!currentReachLoadedFromSession) {
+      await safeUpdateAssignmentSessionRefinement(reachId);
+    }
+
+    var contextMessage = "Loaded " + activeProblemIds.length + " active problem field(s) for reach " + reachId + ".";
+    if (currentReachLoadedFromSession) {
+      contextMessage += " The reach was resumed from the active assignment session because the current URL did not contain a reach_id.";
+    }
+    if (currentReachIsImpounded !== null || currentReachHasBarrierContext !== null) {
+      contextMessage += " Previously saved context answers were loaded where available. You can change them before continuing.";
+    } else {
+      contextMessage += " Answer the context questions to filter the suggested measures.";
+    }
+    setStatus(contextMessage, "success");
 
   } catch (error) {
     console.error(error);
@@ -3630,6 +3732,7 @@ async function continueAfterContextQuestions() {
   );
 
   updateProblemDisplay();
+  await safeUpdateAssignmentSessionRefinement(getCurrentReachId());
   buildMeasureList(suggestedMeasureIds);
   selected = {};
 
@@ -3641,7 +3744,7 @@ async function continueAfterContextQuestions() {
 
   if (CONFIG.USE_EXISTING_SELECTION_IF_AVAILABLE) {
     try {
-      var existingMeasureIds = await queryMeasureIdsForReach(getReachIdFromUrl());
+      var existingMeasureIds = await queryMeasureIdsForReach(getCurrentReachId());
       if (existingMeasureIds.length > 0) {
         applyExistingSelection(existingMeasureIds);
       }
@@ -3924,8 +4027,92 @@ function getReachIdFromUrl() {
   return cleanedValue.length > 0 ? cleanedValue : null;
 }
 
+function getCurrentReachId() {
+  return currentReachId || getReachIdFromUrl();
+}
+
+async function resolveReachIdForInitialise() {
+  var reachIdFromUrl = getReachIdFromUrl();
+
+  if (reachIdFromUrl) {
+    currentReachId = reachIdFromUrl;
+    currentReachLoadedFromSession = false;
+    saveActiveReachIdToBrowserSession(reachIdFromUrl);
+    return reachIdFromUrl;
+  }
+
+  // When Experience Builder clears the dynamic {D4A_ID} token, the Embed URL
+  // becomes ?reach_id=&session_id=default. Treat that as "no new reach was
+  // selected" and resume the active reach instead of clearing the workflow.
+  var browserReachId = getActiveReachIdFromBrowserSession();
+  activeAssignmentSessionAttributes = await safeGetActiveAssignmentSessionAttributes();
+
+  var sessionReachId = null;
+  if (activeAssignmentSessionAttributes) {
+    sessionReachId = cleanSessionValue(
+      activeAssignmentSessionAttributes[CONFIG.FIELD_SESSION_ACTIVE_REACH_ID]
+    );
+  }
+
+  // Prefer the browser session value here because it is written immediately
+  // when the user clicks a reach. The ArcGIS session-table update may lag by a
+  // moment if the Embed reloads quickly after the map selection changes.
+  if (browserReachId) {
+    currentReachId = browserReachId;
+    currentReachLoadedFromSession = true;
+
+    // Only use session workflow metadata if it belongs to the same active reach.
+    if (sessionReachId !== browserReachId) {
+      activeAssignmentSessionAttributes = null;
+    }
+
+    return browserReachId;
+  }
+
+  if (sessionReachId) {
+    currentReachId = sessionReachId;
+    currentReachLoadedFromSession = true;
+    saveActiveReachIdToBrowserSession(sessionReachId);
+    return sessionReachId;
+  }
+
+  return null;
+}
+
+function saveActiveReachIdToBrowserSession(reachId) {
+  if (!reachId) { return; }
+
+  try {
+    var sessionId = getSessionId ? getSessionId() : "default";
+    window.sessionStorage.setItem("measure_selection_active_reach_id_" + sessionId, cleanSessionValue(reachId));
+  } catch (error) {
+    console.warn("Could not write active reach ID to browser session storage.", error);
+  }
+}
+
+function getActiveReachIdFromBrowserSession() {
+  try {
+    var sessionId = getSessionId ? getSessionId() : "default";
+    return cleanSessionValue(window.sessionStorage.getItem("measure_selection_active_reach_id_" + sessionId)) || null;
+  } catch (error) {
+    console.warn("Could not read active reach ID from browser session storage.", error);
+    return null;
+  }
+}
+
+async function safeGetActiveAssignmentSessionAttributes() {
+  if (!isAssignmentSessionConfigured()) { return null; }
+
+  try {
+    return await queryAssignmentSessionAttributes(getSessionId());
+  } catch (error) {
+    console.warn("Assignment session table could not be read.", error);
+    return null;
+  }
+}
+
 function showCurrentReach() {
-  var reachId = getReachIdFromUrl();
+  var reachId = getCurrentReachId();
   var el = document.getElementById("reach-display");
 
   if (!el) { return; }
@@ -4031,13 +4218,13 @@ async function queryMeasureIdsForReach(reachId) {
 async function confirmSelection() {
   clearStatus();
 
-  var reachId = getReachIdFromUrl();
+  var reachId = getCurrentReachId();
   var keys = Object.keys(selected).sort(function(a, b) {
     return getMeasureNumber(a) - getMeasureNumber(b);
   });
 
   if (!reachId) {
-    setStatus("No reach_id was found in the URL. Open this page with ?reach_id=YOUR_REACH_ID.", "error");
+    setStatus("No active reach was found. Click a reach on the map/list to start the workflow.", "error");
     return;
   }
 
@@ -4051,10 +4238,11 @@ async function confirmSelection() {
     return;
   }
 
-  if (keys.length === 0) {
-    setStatus("No measures selected for reach " + reachId + ".", "error");
-    return;
-  }
+  // A reach can be confirmed with zero selected measures.
+  // This means: the reach has been assessed, but the user decided not to keep
+  // any of the suggested measures. In that case the script clears previous
+  // selected-measure rows, resets the automatic reach/barrier measure fields,
+  // and updates the reach assessment status to fully assigned / no pending work.
 
   var confirmButton = document.getElementById("confirm-button");
   confirmButton.disabled = true;
@@ -4095,6 +4283,11 @@ async function confirmSelection() {
       };
     });
 
+    var damAutoAssignMessage = "";
+    if (CONFIG.AUTO_ASSIGN_DAM_MEASURES_TO_BARRIER_LAYER) {
+      damAutoAssignMessage = await autoAssignDamMeasuresToBarrierLayer(reachId, assignmentRecords);
+    }
+
     var features = assignmentRecords.map(function(record) {
       var attributes = {};
 
@@ -4122,23 +4315,25 @@ async function confirmSelection() {
       return { attributes: attributes };
     });
 
-    var addResult = await addSelectedRows(features);
+    if (features.length > 0) {
+      var addResult = await addSelectedRows(features);
 
-    if (!allAddsSuccessful(addResult)) {
-      console.error(addResult);
-      setStatus("The request was sent, but one or more rows were not saved. Check the browser console.", "error");
-      return;
+      if (!allAddsSuccessful(addResult)) {
+        console.error(addResult);
+        setStatus("The request was sent, but one or more rows were not saved. Check the browser console.", "error");
+        return;
+      }
+
+      if (addResult && addResult.addResults) {
+        addResult.addResults.forEach(function(result, index) {
+          if (assignmentRecords[index]) {
+            assignmentRecords[index].objectId = result.objectId || result.objectid || result.OBJECTID || null;
+          }
+        });
+      }
     }
 
-    if (addResult && addResult.addResults) {
-      addResult.addResults.forEach(function(result, index) {
-        if (assignmentRecords[index]) {
-          assignmentRecords[index].objectId = result.objectId || result.objectid || result.OBJECTID || null;
-        }
-      });
-    }
-
-    var pendingText = getPendingAssignmentSummaryText(keys);
+    var pendingText = getPendingAssignmentSummaryTextFromRecords(assignmentRecords);
 
     var statusParts = ["Selection saved for reach " + reachId + "."];
 
@@ -4149,12 +4344,28 @@ async function confirmSelection() {
       statusParts.push("Measure-status layer URL is not configured, so D4A fields were not updated.");
     }
 
+    if (damAutoAssignMessage) {
+      statusParts.push(damAutoAssignMessage);
+    }
+
     await updateReachAssessmentStatusForCurrentState(reachId, null);
     statusParts.push("Reach assessment progress was updated.");
 
+    if (keys.length === 0) {
+      statusParts.unshift("No measures were kept for this reach; previous selections and automatic measure fields were cleared.");
+    }
+
     setStatus(statusParts.join(" ") + pendingText, "success");
 
-    showAssignmentDashboard();
+    if (assignmentRecords.length > 0) {
+      showAssignmentDashboard();
+    } else {
+      await safeUpdateAssignmentSessionCompleted(reachId);
+      document.getElementById("assignment-dashboard").classList.add("hidden");
+      document.getElementById("context-panel").classList.remove("hidden");
+      document.getElementById("refinement-layout").classList.remove("hidden");
+      updateSelectedList();
+    }
 
   } catch (error) {
     console.error(error);
@@ -4263,6 +4474,336 @@ async function queryObjectIdsForReach(reachId) {
 
   return result.objectIds || [];
 }
+
+
+/* ------------------------------------------------------------------
+   ARCGIS REST FUNCTIONS FOR DAM / BARRIER MEASURE LAYER
+------------------------------------------------------------------ */
+
+function isDamMeasureId(measureId) {
+  var number = getMeasureNumber(normalizeMeasureId(measureId));
+
+  return (
+    (number >= 1 && number <= 14) ||
+    (number >= 27 && number <= 38) ||
+    (number >= 52 && number <= 57)
+  );
+}
+
+function getDamMeasureRecords(records) {
+  return records.filter(function(record) {
+    return isDamMeasureId(record.measure_id);
+  });
+}
+
+async function autoAssignDamMeasuresToBarrierLayer(reachId, records) {
+  var damRecords = getDamMeasureRecords(records);
+
+  // Even if no dam/barrier measures are currently selected, we still update
+  // the matched barrier feature when RESET_UNSELECTED_DAM_MEASURE_FIELDS_TO_ZERO
+  // is true. This keeps the barrier layer synchronized when a user reopens a
+  // reach, unticks a previously selected dam/barrier measure, and confirms again.
+  if (damRecords.length === 0 && !CONFIG.RESET_UNSELECTED_DAM_MEASURE_FIELDS_TO_ZERO) {
+    return "";
+  }
+
+  if (!isUrlConfigured(CONFIG.DAM_MEASURES_LAYER_URL)) {
+    if (damRecords.length > 0) {
+      return "Warning: dam/barrier measures were selected, but DAM_MEASURES_LAYER_URL is not configured, so they remain pending.";
+    }
+    return "";
+  }
+
+  var match = await findDamBarrierFeaturesForReach(reachId);
+
+  if (!match || !match.objectIds || match.objectIds.length === 0) {
+    damRecords.forEach(function(record) {
+      record.assignment_notes = "No matching downstream or within-reach barrier point found for reach " + reachId + " in " + CONFIG.FIELD_DAM_REACH_ID_START + " or " + CONFIG.FIELD_DAM_REACH_ID_MIDDLE + ".";
+    });
+
+    if (damRecords.length > 0) {
+      return "Warning: " + damRecords.length + " dam/barrier measure(s) could not be automatically assigned because no downstream or within-reach barrier point matched " + reachId + " in " + CONFIG.FIELD_DAM_REACH_ID_START + " or " + CONFIG.FIELD_DAM_REACH_ID_MIDDLE + ".";
+    }
+
+    return "";
+  }
+
+  var layerInfo = await getDamMeasuresLayerInfo();
+  var objectIdField = layerInfo.objectIdField || "OBJECTID";
+  var existingD4AFields = getExistingD4AFieldsFromLayerInfo(layerInfo);
+
+  if (existingD4AFields.length === 0) {
+    return "Warning: a matching barrier point was found, but the dam/barrier layer does not contain D4A measure fields to update.";
+  }
+
+  var fieldLookup = {};
+  existingD4AFields.forEach(function(fieldName) {
+    fieldLookup[normalizeMeasureId(fieldName)] = fieldName;
+  });
+
+  var selectedDamMeasureSet = {};
+  damRecords.forEach(function(record) {
+    selectedDamMeasureSet[normalizeMeasureId(record.measure_id)] = true;
+  });
+
+  var damMeasureFieldNames = existingD4AFields.filter(function(fieldName) {
+    return isDamMeasureId(fieldName);
+  });
+
+  var matchedSelectedFieldNames = [];
+  var missingMeasureFields = [];
+
+  damRecords.forEach(function(record) {
+    var normalizedId = normalizeMeasureId(record.measure_id);
+
+    if (fieldLookup[normalizedId]) {
+      matchedSelectedFieldNames.push(fieldLookup[normalizedId]);
+    } else {
+      missingMeasureFields.push(record.measure_id);
+    }
+  });
+
+  matchedSelectedFieldNames = Array.from(new Set(matchedSelectedFieldNames));
+
+  if (damMeasureFieldNames.length === 0) {
+    return "Warning: matching barrier point(s) were found, but no D4A dam/barrier measure fields exist in the dam/barrier layer.";
+  }
+
+  if (damRecords.length > 0 && matchedSelectedFieldNames.length === 0) {
+    return "Warning: matching barrier point(s) were found, but none of the selected dam/barrier measure fields exist in the dam/barrier layer.";
+  }
+
+  var fieldsToUpdate;
+
+  if (CONFIG.RESET_UNSELECTED_DAM_MEASURE_FIELDS_TO_ZERO) {
+    // Full synchronization for the dam/barrier measure set:
+    // selected dam/barrier measures become 1; unselected dam/barrier measures become 0.
+    fieldsToUpdate = damMeasureFieldNames;
+  } else {
+    // Legacy behavior: only selected dam/barrier measures are set to 1.
+    fieldsToUpdate = matchedSelectedFieldNames;
+  }
+
+  var features = match.objectIds.map(function(objectId) {
+    var attributes = {};
+    attributes[objectIdField] = objectId;
+
+    fieldsToUpdate.forEach(function(fieldName) {
+      var normalizedFieldName = normalizeMeasureId(fieldName);
+
+      if (CONFIG.RESET_UNSELECTED_DAM_MEASURE_FIELDS_TO_ZERO) {
+        attributes[fieldName] = selectedDamMeasureSet[normalizedFieldName] ? 1 : 0;
+      } else if (selectedDamMeasureSet[normalizedFieldName]) {
+        attributes[fieldName] = 1;
+      }
+    });
+
+    return { attributes: attributes };
+  });
+
+  var updateResult = await updateDamBarrierFeatures(features);
+
+  if (!allUpdatesSuccessful(updateResult)) {
+    console.error("Dam/barrier updateFeatures result:", updateResult);
+    throw new Error(buildGenericUpdateFeaturesErrorMessage(updateResult, "Dam/barrier measure update failed"));
+  }
+
+  var now = Date.now();
+  var assignedFeatureId = match.objectIds.join(",");
+
+  damRecords.forEach(function(record) {
+    var normalizedId = normalizeMeasureId(record.measure_id);
+
+    if (fieldLookup[normalizedId]) {
+      record.assignment_status = CONFIG.ASSIGNMENT_STATUS_ASSIGNED;
+      record.assigned_feature_id = assignedFeatureId;
+      record.assigned_layer = CONFIG.DAM_MEASURES_LAYER_NAME || "Dam/barrier layer";
+      record.assigned_at = now;
+      record.assignment_notes = "Automatically assigned to barrier point(s) via " + match.matchedField + ".";
+    } else {
+      record.assignment_notes = "Matching barrier point found, but field " + record.measure_id + " was not found in dam/barrier layer.";
+    }
+  });
+
+  if (damRecords.length === 0) {
+    return "Dam/barrier layer synchronized: all dam/barrier measure fields on the matched barrier point(s) were reset to 0 using " + match.matchedField + ".";
+  }
+
+  var message = "Dam/barrier measures were automatically assigned to " + match.objectIds.length + " barrier point(s) using " + match.matchedField + ".";
+
+  if (CONFIG.RESET_UNSELECTED_DAM_MEASURE_FIELDS_TO_ZERO) {
+    message += " Unselected dam/barrier measure fields on the matched barrier point(s) were reset to 0.";
+  }
+
+  if (missingMeasureFields.length > 0) {
+    message += " Warning: missing measure field(s) in dam/barrier layer: " + missingMeasureFields.join(", ") + ".";
+  }
+
+  return message;
+}
+
+async function findDamBarrierFeaturesForReach(reachId) {
+  // Reaches are digitised downstream → upstream.
+  // Therefore START is the downstream end of the reach and END is the upstream end.
+  // For automatic barrier assignment we intentionally use:
+  //   1. D4A_ID_START  = downstream barrier of the selected reach
+  //   2. D4A_ID_MIDDLE = barrier located within the selected reach
+  //   3. no D4A_ID_END fallback, because that would assign to the upstream barrier
+  var startMatch = await queryDamBarrierObjectIdsByField(CONFIG.FIELD_DAM_REACH_ID_START, reachId);
+
+  if (startMatch.length > 0) {
+    return {
+      objectIds: startMatch,
+      matchedField: CONFIG.FIELD_DAM_REACH_ID_START
+    };
+  }
+
+  var middleMatch = await queryDamBarrierObjectIdsByField(CONFIG.FIELD_DAM_REACH_ID_MIDDLE, reachId);
+
+  if (middleMatch.length > 0) {
+    return {
+      objectIds: middleMatch,
+      matchedField: CONFIG.FIELD_DAM_REACH_ID_MIDDLE
+    };
+  }
+
+  return {
+    objectIds: [],
+    matchedField: null
+  };
+}
+
+async function queryDamBarrierObjectIdsByField(fieldName, reachId) {
+  var url = CONFIG.DAM_MEASURES_LAYER_URL.replace(/\/$/, "") + "/query";
+  var where = fieldName + " = '" + escapeSqlLiteral(reachId) + "'";
+
+  var formData = new FormData();
+  formData.append("f", "json");
+  formData.append("where", where);
+  formData.append("returnIdsOnly", "true");
+
+  if (CONFIG.DAM_MEASURES_TOKEN) {
+    formData.append("token", CONFIG.DAM_MEASURES_TOKEN);
+  }
+
+  var response = await fetch(url, {
+    method: "POST",
+    body: formData
+  });
+
+  if (!response.ok) {
+    throw new Error("HTTP error while querying dam/barrier layer: " + response.status);
+  }
+
+  var result = await response.json();
+
+  if (result.error) {
+    throw new Error(result.error.message || "ArcGIS query error from dam/barrier layer.");
+  }
+
+  return result.objectIds || [];
+}
+
+async function getDamMeasuresLayerInfo() {
+  if (damMeasuresLayerInfoCache) {
+    return damMeasuresLayerInfoCache;
+  }
+
+  var url = CONFIG.DAM_MEASURES_LAYER_URL.replace(/\/$/, "");
+
+  var formData = new FormData();
+  formData.append("f", "json");
+
+  if (CONFIG.DAM_MEASURES_TOKEN) {
+    formData.append("token", CONFIG.DAM_MEASURES_TOKEN);
+  }
+
+  var response = await fetch(url, {
+    method: "POST",
+    body: formData
+  });
+
+  if (!response.ok) {
+    throw new Error("HTTP error while reading dam/barrier layer metadata: " + response.status);
+  }
+
+  var result = await response.json();
+
+  if (result.error) {
+    throw new Error(result.error.message || "ArcGIS metadata error from dam/barrier layer.");
+  }
+
+  if (!result.fields) {
+    throw new Error("Could not read fields from the dam/barrier layer.");
+  }
+
+  damMeasuresLayerInfoCache = result;
+  return result;
+}
+
+function getExistingD4AFieldsFromLayerInfo(layerInfo) {
+  return layerInfo.fields
+    .map(function(field) { return field.name; })
+    .filter(function(fieldName) {
+      return /^D4A_\d{1,3}$/i.test(fieldName);
+    });
+}
+
+async function updateDamBarrierFeatures(features) {
+  var url = CONFIG.DAM_MEASURES_LAYER_URL.replace(/\/$/, "") + "/updateFeatures";
+
+  var formData = new FormData();
+  formData.append("f", "json");
+  formData.append("features", JSON.stringify(features));
+
+  if (CONFIG.DAM_MEASURES_TOKEN) {
+    formData.append("token", CONFIG.DAM_MEASURES_TOKEN);
+  }
+
+  var response = await fetch(url, {
+    method: "POST",
+    body: formData
+  });
+
+  if (!response.ok) {
+    throw new Error("HTTP error while updating dam/barrier layer: " + response.status);
+  }
+
+  var result = await response.json();
+
+  if (result.error) {
+    throw new Error(result.error.message || "ArcGIS updateFeatures error for dam/barrier layer.");
+  }
+
+  return result;
+}
+
+function buildGenericUpdateFeaturesErrorMessage(result, prefix) {
+  if (!result || !result.updateResults || result.updateResults.length === 0) {
+    return prefix + ": ArcGIS updateFeatures returned no updateResults.";
+  }
+
+  var errors = result.updateResults
+    .filter(function(r) { return r.success !== true; })
+    .map(function(r, index) {
+      if (!r.error) {
+        return "Row " + (index + 1) + ": unsuccessful update with no ArcGIS error details.";
+      }
+
+      var parts = ["Row " + (index + 1)];
+      if (r.error.code !== undefined) { parts.push("code " + r.error.code); }
+      if (r.error.message) { parts.push(r.error.message); }
+      if (r.error.description) { parts.push(r.error.description); }
+      return parts.join(": ");
+    });
+
+  if (errors.length === 0) {
+    return prefix + ": ArcGIS updateFeatures returned an unsuccessful result, but no detailed error was provided.";
+  }
+
+  return prefix + ": " + errors.join(" | ");
+}
+
 
 /* ------------------------------------------------------------------
    ARCGIS REST FUNCTIONS FOR MEASURE-STATUS FEATURE LAYER
@@ -4726,6 +5267,311 @@ async function queryMeasureStatusObjectIdsForReach(reachId) {
 }
 
 
+
+/* ------------------------------------------------------------------
+   ASSIGNMENT SESSION TABLE
+------------------------------------------------------------------ */
+
+function getSessionId() {
+  var params = new URLSearchParams(window.location.search);
+  return cleanSessionValue(
+    params.get("session_id") ||
+    params.get("Session_ID") ||
+    params.get("SESSION_ID") ||
+    CONFIG.DEFAULT_SESSION_ID ||
+    "default"
+  );
+}
+
+function cleanSessionValue(value) {
+  if (value === null || value === undefined) { return ""; }
+  return String(value).replace(/\u00a0/g, " ").trim();
+}
+
+function isAssignmentSessionConfigured() {
+  return isUrlConfigured(CONFIG.ASSIGNMENT_SESSION_TABLE_URL);
+}
+
+async function safeUpdateAssignmentSessionRefinement(reachId) {
+  if (!reachId || !isAssignmentSessionConfigured()) { return null; }
+
+  var attributes = buildBaseAssignmentSessionAttributes(reachId, "refinement");
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_ASSIGNMENT_GROUP] = "";
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_ASSIGNMENT_TARGET] = "";
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_GEOMETRY_TYPE] = "";
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_EDIT_TOOL] = "";
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_MEASURE_IDS] = "";
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_MEASURE_COUNT] = 0;
+
+  return safeUpsertAssignmentSession(attributes);
+}
+
+async function safeUpdateAssignmentSessionForGroup(reachId, group, records) {
+  if (!reachId || !group || !isAssignmentSessionConfigured()) { return null; }
+
+  var pendingRecords = (records || []).filter(function(record) {
+    return record.assignment_status === CONFIG.ASSIGNMENT_STATUS_PENDING ||
+      record.assignment_status === CONFIG.ASSIGNMENT_STATUS_UNCLASSIFIED;
+  });
+
+  var sample = pendingRecords[0] || (records && records[0]) || null;
+  var attributes = buildBaseAssignmentSessionAttributes(reachId, pendingRecords.length > 0 ? "editing" : "completed");
+
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_ASSIGNMENT_GROUP] = group;
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_ASSIGNMENT_TARGET] = sample && sample.assignment_target ? sample.assignment_target : "";
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_GEOMETRY_TYPE] = sample && sample.geometry_type ? sample.geometry_type : "";
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_EDIT_TOOL] = getEditToolLabelForAssignmentGroup(group, sample);
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_MEASURE_IDS] = pendingRecords.map(function(record) {
+    return record.measure_id;
+  }).join(",");
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_MEASURE_COUNT] = pendingRecords.length;
+
+  return safeUpsertAssignmentSession(attributes);
+}
+
+async function safeUpdateAssignmentSessionCompleted(reachId) {
+  if (!reachId || !isAssignmentSessionConfigured()) { return null; }
+
+  var attributes = buildBaseAssignmentSessionAttributes(reachId, "completed");
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_ASSIGNMENT_GROUP] = "";
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_ASSIGNMENT_TARGET] = "";
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_GEOMETRY_TYPE] = "";
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_EDIT_TOOL] = "";
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_MEASURE_IDS] = "";
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_MEASURE_COUNT] = 0;
+
+  return safeUpsertAssignmentSession(attributes);
+}
+
+function buildBaseAssignmentSessionAttributes(reachId, workflowStatus) {
+  var attributes = {};
+  attributes[CONFIG.FIELD_SESSION_ID] = getSessionId();
+  attributes[CONFIG.FIELD_SESSION_ACTIVE_REACH_ID] = cleanSessionValue(reachId);
+  attributes[CONFIG.FIELD_SESSION_WORKFLOW_STATUS] = workflowStatus;
+  attributes[CONFIG.FIELD_SESSION_UPDATED_AT] = Date.now();
+  return attributes;
+}
+
+async function safeUpsertAssignmentSession(attributes) {
+  try {
+    return await upsertAssignmentSession(attributes);
+  } catch (error) {
+    console.warn("Assignment session table could not be updated.", error);
+    return null;
+  }
+}
+
+async function upsertAssignmentSession(attributes) {
+  var sessionId = attributes[CONFIG.FIELD_SESSION_ID] || getSessionId();
+  var objectIds = await queryAssignmentSessionObjectIds(sessionId);
+
+  if (objectIds.length > 0) {
+    var info = await getAssignmentSessionTableInfo();
+    var objectIdField = info.objectIdField || "OBJECTID";
+    attributes[objectIdField] = objectIds[0];
+    return updateAssignmentSessionRow(attributes);
+  }
+
+  return addAssignmentSessionRow(attributes);
+}
+
+async function queryAssignmentSessionAttributes(sessionId) {
+  var url = CONFIG.ASSIGNMENT_SESSION_TABLE_URL.replace(/\/$/, "") + "/query";
+  var where = CONFIG.FIELD_SESSION_ID + " = '" + escapeSqlLiteral(sessionId) + "'";
+
+  var formData = new FormData();
+  formData.append("f", "json");
+  formData.append("where", where);
+  formData.append("outFields", "*");
+  formData.append("returnGeometry", "false");
+  formData.append("resultRecordCount", "1");
+
+  if (CONFIG.ASSIGNMENT_SESSION_TOKEN) {
+    formData.append("token", CONFIG.ASSIGNMENT_SESSION_TOKEN);
+  }
+
+  var response = await fetch(url, { method: "POST", body: formData });
+
+  if (!response.ok) {
+    throw new Error("HTTP error while reading assignment session table: " + response.status);
+  }
+
+  var result = await response.json();
+
+  if (result.error) {
+    throw new Error(result.error.message || "ArcGIS query error from assignment session table.");
+  }
+
+  if (!result.features || result.features.length === 0) {
+    return null;
+  }
+
+  return result.features[0].attributes || null;
+}
+
+async function queryAssignmentSessionObjectIds(sessionId) {
+  var url = CONFIG.ASSIGNMENT_SESSION_TABLE_URL.replace(/\/$/, "") + "/query";
+  var where = CONFIG.FIELD_SESSION_ID + " = '" + escapeSqlLiteral(sessionId) + "'";
+
+  var formData = new FormData();
+  formData.append("f", "json");
+  formData.append("where", where);
+  formData.append("returnIdsOnly", "true");
+
+  if (CONFIG.ASSIGNMENT_SESSION_TOKEN) {
+    formData.append("token", CONFIG.ASSIGNMENT_SESSION_TOKEN);
+  }
+
+  var response = await fetch(url, { method: "POST", body: formData });
+
+  if (!response.ok) {
+    throw new Error("HTTP error while querying assignment session table: " + response.status);
+  }
+
+  var result = await response.json();
+
+  if (result.error) {
+    throw new Error(result.error.message || "ArcGIS query error from assignment session table.");
+  }
+
+  return result.objectIds || [];
+}
+
+async function getAssignmentSessionTableInfo() {
+  if (assignmentSessionTableInfoCache) {
+    return assignmentSessionTableInfoCache;
+  }
+
+  var url = CONFIG.ASSIGNMENT_SESSION_TABLE_URL.replace(/\/$/, "");
+  var formData = new FormData();
+  formData.append("f", "json");
+
+  if (CONFIG.ASSIGNMENT_SESSION_TOKEN) {
+    formData.append("token", CONFIG.ASSIGNMENT_SESSION_TOKEN);
+  }
+
+  var response = await fetch(url, { method: "POST", body: formData });
+
+  if (!response.ok) {
+    throw new Error("HTTP error while reading assignment session table metadata: " + response.status);
+  }
+
+  var result = await response.json();
+
+  if (result.error) {
+    throw new Error(result.error.message || "ArcGIS metadata error from assignment session table.");
+  }
+
+  assignmentSessionTableInfoCache = result;
+  return result;
+}
+
+async function addAssignmentSessionRow(attributes) {
+  var url = CONFIG.ASSIGNMENT_SESSION_TABLE_URL.replace(/\/$/, "") + "/addFeatures";
+  var formData = new FormData();
+  formData.append("f", "json");
+  formData.append("features", JSON.stringify([{ attributes: attributes }]));
+
+  if (CONFIG.ASSIGNMENT_SESSION_TOKEN) {
+    formData.append("token", CONFIG.ASSIGNMENT_SESSION_TOKEN);
+  }
+
+  var response = await fetch(url, { method: "POST", body: formData });
+
+  if (!response.ok) {
+    throw new Error("HTTP error while adding assignment session row: " + response.status);
+  }
+
+  var result = await response.json();
+
+  if (result.error) {
+    throw new Error(result.error.message || "ArcGIS addFeatures error from assignment session table.");
+  }
+
+  if (!allAddsSuccessful(result)) {
+    throw new Error(buildAddFeaturesErrorMessage(result, "assignment session table"));
+  }
+
+  return result;
+}
+
+async function updateAssignmentSessionRow(attributes) {
+  var url = CONFIG.ASSIGNMENT_SESSION_TABLE_URL.replace(/\/$/, "") + "/updateFeatures";
+  var formData = new FormData();
+  formData.append("f", "json");
+  formData.append("features", JSON.stringify([{ attributes: attributes }]));
+
+  if (CONFIG.ASSIGNMENT_SESSION_TOKEN) {
+    formData.append("token", CONFIG.ASSIGNMENT_SESSION_TOKEN);
+  }
+
+  var response = await fetch(url, { method: "POST", body: formData });
+
+  if (!response.ok) {
+    throw new Error("HTTP error while updating assignment session row: " + response.status);
+  }
+
+  var result = await response.json();
+
+  if (result.error) {
+    throw new Error(result.error.message || "ArcGIS updateFeatures error from assignment session table.");
+  }
+
+  if (!allUpdatesSuccessful(result)) {
+    throw new Error(buildUpdateFeaturesErrorMessageForResult(result, "assignment session table"));
+  }
+
+  return result;
+}
+
+function buildAddFeaturesErrorMessage(result, label) {
+  label = label || "table";
+
+  if (!result || !result.addResults || result.addResults.length === 0) {
+    return "ArcGIS addFeatures returned no addResults for the " + label + ".";
+  }
+
+  var errors = result.addResults
+    .filter(function(r) { return r.success !== true; })
+    .map(function(r, index) {
+      if (!r.error) {
+        return "Row " + (index + 1) + ": unsuccessful add with no ArcGIS error details.";
+      }
+
+      var parts = ["Row " + (index + 1)];
+      if (r.error.code !== undefined) { parts.push("code " + r.error.code); }
+      if (r.error.message) { parts.push(r.error.message); }
+      if (r.error.description) { parts.push(r.error.description); }
+      return parts.join(": ");
+    });
+
+  return "ArcGIS addFeatures failed for the " + label + ": " + errors.join(" | ");
+}
+
+function buildUpdateFeaturesErrorMessageForResult(result, label) {
+  label = label || "layer/table";
+
+  if (!result || !result.updateResults || result.updateResults.length === 0) {
+    return "ArcGIS updateFeatures returned no updateResults for the " + label + ".";
+  }
+
+  var errors = result.updateResults
+    .filter(function(r) { return r.success !== true; })
+    .map(function(r) {
+      if (!r.error) {
+        return "Unsuccessful update with no ArcGIS error details.";
+      }
+
+      var parts = [];
+      if (r.error.code !== undefined) { parts.push("code " + r.error.code); }
+      if (r.error.message) { parts.push(r.error.message); }
+      if (r.error.description) { parts.push(r.error.description); }
+      return parts.join(": ");
+    });
+
+  return "ArcGIS updateFeatures failed for the " + label + ": " + errors.join(" | ");
+}
+
 /* ------------------------------------------------------------------
    CONTEXT FILTERS AND ASSIGNMENT DASHBOARD
 ------------------------------------------------------------------ */
@@ -4761,6 +5607,23 @@ function isBarrierOnlyRule(rule) {
   return false;
 }
 
+function getReachBarrierContextStatus(attributes) {
+  // Priority:
+  // 1. URL parameter override, e.g. ?has_barrier=yes
+  // 2. Saved answer in the reach/problem layer field filter_barrier_answer
+  // 3. Unknown/null, so the user has to answer the question
+  var fromUrl = getBarrierContextFromUrl();
+  if (fromUrl !== null) { return fromUrl; }
+
+  if (attributes && CONFIG.FIELD_FILTER_BARRIER_ANSWER) {
+    var savedValue = getAttributeCaseInsensitive(attributes, CONFIG.FIELD_FILTER_BARRIER_ANSWER);
+    var parsedSavedValue = parseYesNoContextValue(savedValue);
+    if (parsedSavedValue !== null) { return parsedSavedValue; }
+  }
+
+  return null;
+}
+
 function getBarrierContextFromUrl() {
   var params = new URLSearchParams(window.location.search);
   var value =
@@ -4769,14 +5632,56 @@ function getBarrierContextFromUrl() {
     params.get("Barrier") ||
     params.get("HAS_BARRIER");
 
+  return parseYesNoContextValue(value);
+}
+
+function parseYesNoContextValue(value) {
   if (value === null || value === undefined || value === "") { return null; }
 
-  var text = String(value).trim().toLowerCase();
+  var text = String(value).replace(/\u00a0/g, " ").trim().toLowerCase();
 
-  if (["1", "yes", "y", "true", "barrier"].indexOf(text) !== -1) { return true; }
-  if (["0", "no", "n", "false", "none", "no_barrier"].indexOf(text) !== -1) { return false; }
+  if (["1", "yes", "y", "true", "barrier", "impounded"].indexOf(text) !== -1) { return true; }
+  if (["0", "no", "n", "false", "none", "no_barrier", "not_impounded", "not impounded", "free_flowing", "free-flowing"].indexOf(text) !== -1) { return false; }
 
   return null;
+}
+
+function goBackToRefinement() {
+  var hasConfirmedAssignments = assignmentRecords.some(function(record) {
+    return record.assignment_status === CONFIG.ASSIGNMENT_STATUS_ASSIGNED &&
+      record.assigned_layer !== CONFIG.ASSIGNED_LAYER_REACH;
+  });
+
+  var dashboard = document.getElementById("assignment-dashboard");
+  var contextPanel = document.getElementById("context-panel");
+  var refinementLayout = document.getElementById("refinement-layout");
+
+  if (!dashboard || !contextPanel || !refinementLayout) {
+    console.error("Back button failed: one or more layout elements were not found.", {
+      dashboard: dashboard,
+      contextPanel: contextPanel,
+      refinementLayout: refinementLayout
+    });
+    return;
+  }
+
+  dashboard.classList.add("hidden");
+  contextPanel.classList.remove("hidden");
+  refinementLayout.classList.remove("hidden");
+
+  activeAssignmentGroup = null;
+  safeUpdateAssignmentSessionRefinement(getCurrentReachId());
+  refreshCheckedStates();
+  updateSelectedList();
+
+  if (hasConfirmedAssignments) {
+    setStatus(
+      "Returned to selected measures. Warning: one or more assignment groups have already been confirmed. If you change the selected measures and confirm again, the selected-measures rows for this reach will be recreated and assignment progress may be reset.",
+      "error"
+    );
+  } else {
+    setStatus("You can now change the selected measures. Click Confirm selection again to save the revised list.", "");
+  }
 }
 
 function showAssignmentDashboard() {
@@ -4876,6 +5781,7 @@ function openAssignmentGroup(group) {
   }
 
   renderAssignmentToolPanel(group, records, summary, toolPanel);
+  safeUpdateAssignmentSessionForGroup(getCurrentReachId(), group, records);
 }
 
 function getEditToolLabelForAssignmentGroup(group, sample) {
@@ -4942,11 +5848,18 @@ async function confirmActiveGroupAssignment() {
 
   try {
     await updateSelectedMeasureAssignmentRows(recordsToUpdate, targetFeatureId, assignedLayer);
-    await updateReachAssessmentStatusForCurrentState(getReachIdFromUrl(), group);
+    await updateReachAssessmentStatusForCurrentState(getCurrentReachId(), group);
     setStatus("Assigned " + recordsToUpdate.length + " measure(s) in " + group + ". Reach assessment progress was updated.", "success");
 
-    activeAssignmentGroup = findNextPendingAssignmentGroup() || group;
-    renderAssignmentDashboard();
+    var nextPendingGroup = findNextPendingAssignmentGroup();
+    if (nextPendingGroup) {
+      activeAssignmentGroup = nextPendingGroup;
+      renderAssignmentDashboard();
+    } else {
+      activeAssignmentGroup = group;
+      await safeUpdateAssignmentSessionCompleted(getCurrentReachId());
+      renderAssignmentDashboard();
+    }
 
   } catch (error) {
     console.error(error);
@@ -5182,17 +6095,30 @@ function isImpoundmentOnlyRule(rule) {
 }
 
 function getReachImpoundmentStatus(attributes) {
+  // Priority:
+  // 1. URL parameter override, e.g. ?is_impounded=yes
+  // 2. Saved answer in the reach/problem layer field filter_impounded_answer
+  // 3. Optional reach attribute is_impounded
+  // 4. Unknown/null, so the user has to answer the question
   var fromUrl = getImpoundmentStatusFromUrl();
 
   if (fromUrl !== null) { return fromUrl; }
 
+  if (attributes && CONFIG.FIELD_FILTER_IMPOUNDED_ANSWER) {
+    var savedValue = getAttributeCaseInsensitive(attributes, CONFIG.FIELD_FILTER_IMPOUNDED_ANSWER);
+    var parsedSavedValue = parseImpoundmentValue(savedValue);
+    if (parsedSavedValue !== null) { return parsedSavedValue; }
+  }
+
   if (!attributes || !CONFIG.FIELD_REACH_IS_IMPOUNDED) { return null; }
 
-  if (!Object.prototype.hasOwnProperty.call(attributes, CONFIG.FIELD_REACH_IS_IMPOUNDED)) {
+  var impoundedAttributeValue = getAttributeCaseInsensitive(attributes, CONFIG.FIELD_REACH_IS_IMPOUNDED);
+
+  if (impoundedAttributeValue === undefined) {
     return null;
   }
 
-  return parseImpoundmentValue(attributes[CONFIG.FIELD_REACH_IS_IMPOUNDED]);
+  return parseImpoundmentValue(impoundedAttributeValue);
 }
 
 function getImpoundmentStatusFromUrl() {
@@ -5258,6 +6184,29 @@ function getImpoundmentStatusTextForStatus() {
   }
 
   return "; impoundment status was not available";
+}
+
+function getPendingAssignmentSummaryTextFromRecords(records) {
+  var counts = {};
+
+  records.forEach(function(record) {
+    if (record.assignment_status === CONFIG.ASSIGNMENT_STATUS_ASSIGNED) { return; }
+
+    var group = record.assignment_group || "unclassified";
+    counts[group] = (counts[group] || 0) + 1;
+  });
+
+  var groups = Object.keys(counts).sort();
+
+  if (groups.length === 0) {
+    return "";
+  }
+
+  var parts = groups.map(function(group) {
+    return counts[group] + " " + group;
+  });
+
+  return " Pending assignment: " + parts.join(", ") + ".";
 }
 
 function getPendingAssignmentSummaryText(measureIds) {
