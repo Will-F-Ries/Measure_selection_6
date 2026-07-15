@@ -701,6 +701,16 @@ var CONFIG = {
   FIELD_LAST_ASSIGNMENT_GROUP: "last_assignment_group",
   FIELD_REACH_ASSESSMENT_NOTES: "assessment_notes",
 
+  // Persistent active-workflow highlight fields in the reach/problem layer.
+  // Use these fields in a duplicate map layer filtered to active_workflow = 1
+  // and active_session_id = default to keep the reach highlighted while
+  // users select/edit dikes, groynes, barriers or other layers.
+  FIELD_ACTIVE_WORKFLOW: "active_workflow",
+  FIELD_ACTIVE_SESSION_ID: "active_session_id",
+  FIELD_ACTIVE_WORKFLOW_AT: "active_workflow_at",
+  ACTIVE_WORKFLOW_ON_VALUE: 1,
+  ACTIVE_WORKFLOW_OFF_VALUE: 0,
+
   // Numeric coded values for assessment_status in the reach/problem layer.
   ASSESSMENT_STATUS_NOT_ASSESSED: 0,
   ASSESSMENT_STATUS_MEASURES_SELECTED: 1,
@@ -3615,9 +3625,6 @@ var currentReachIsImpounded = null;
 var currentReachHasBarrierContext = null;
 var assignmentRecords = [];
 var activeAssignmentGroup = null;
-var currentReachId = null;
-var currentReachLoadedFromSession = false;
-var activeAssignmentSessionAttributes = null;
 
 /* ------------------------------------------------------------------
    INITIALISE
@@ -3626,21 +3633,15 @@ var activeAssignmentSessionAttributes = null;
 initialise();
 
 async function initialise() {
-  currentReachId = null;
-  currentReachLoadedFromSession = false;
-  activeAssignmentSessionAttributes = null;
-
   showCurrentReach();
 
-  var reachId = await resolveReachIdForInitialise();
+  var reachId = getReachIdFromUrl();
 
   if (!reachId) {
-    setStatus("No active reach was found. Click a reach on the map/list to start the measure workflow.", "");
-    setEmptyMeasureList("No active reach selected.");
+    setStatus("No reach_id was found in the URL. Open this page with ?reach_id=YOUR_REACH_ID.", "error");
+    setEmptyMeasureList("No reach selected.");
     return;
   }
-
-  showCurrentReach();
 
   if (!isUrlConfigured(CONFIG.REACH_PROBLEM_LAYER_URL)) {
     setStatus("REACH_PROBLEM_LAYER_URL has not been configured in the script.", "error");
@@ -3666,25 +3667,15 @@ async function initialise() {
     unfilteredSuggestedMeasureIds = getSuggestedMeasureIds(activeProblemIds);
     suggestedMeasureIds = [];
     selected = {};
-    assignmentRecords = [];
-    activeAssignmentGroup = null;
 
     prefillContextQuestions();
     updateProblemDisplay();
     setEmptyMeasureList("Answer the context questions above to display the refined suggested measures.");
     updateSelectedList();
-
-    // Only write the active reach into the session table when a real reach_id was
-    // supplied by Experience Builder. If the Embed URL later reloads as reach_id=,
-    // keep the previously stored active_reach_id instead of overwriting it with blank.
-    if (!currentReachLoadedFromSession) {
-      await safeUpdateAssignmentSessionRefinement(reachId);
-    }
+    await safeSetActiveWorkflowReach(reachId);
+    await safeUpdateAssignmentSessionRefinement(reachId);
 
     var contextMessage = "Loaded " + activeProblemIds.length + " active problem field(s) for reach " + reachId + ".";
-    if (currentReachLoadedFromSession) {
-      contextMessage += " The reach was resumed from the active assignment session because the current URL did not contain a reach_id.";
-    }
     if (currentReachIsImpounded !== null || currentReachHasBarrierContext !== null) {
       contextMessage += " Previously saved context answers were loaded where available. You can change them before continuing.";
     } else {
@@ -3732,7 +3723,7 @@ async function continueAfterContextQuestions() {
   );
 
   updateProblemDisplay();
-  await safeUpdateAssignmentSessionRefinement(getCurrentReachId());
+  await safeUpdateAssignmentSessionRefinement(getReachIdFromUrl());
   buildMeasureList(suggestedMeasureIds);
   selected = {};
 
@@ -3744,7 +3735,7 @@ async function continueAfterContextQuestions() {
 
   if (CONFIG.USE_EXISTING_SELECTION_IF_AVAILABLE) {
     try {
-      var existingMeasureIds = await queryMeasureIdsForReach(getCurrentReachId());
+      var existingMeasureIds = await queryMeasureIdsForReach(getReachIdFromUrl());
       if (existingMeasureIds.length > 0) {
         applyExistingSelection(existingMeasureIds);
       }
@@ -4027,92 +4018,8 @@ function getReachIdFromUrl() {
   return cleanedValue.length > 0 ? cleanedValue : null;
 }
 
-function getCurrentReachId() {
-  return currentReachId || getReachIdFromUrl();
-}
-
-async function resolveReachIdForInitialise() {
-  var reachIdFromUrl = getReachIdFromUrl();
-
-  if (reachIdFromUrl) {
-    currentReachId = reachIdFromUrl;
-    currentReachLoadedFromSession = false;
-    saveActiveReachIdToBrowserSession(reachIdFromUrl);
-    return reachIdFromUrl;
-  }
-
-  // When Experience Builder clears the dynamic {D4A_ID} token, the Embed URL
-  // becomes ?reach_id=&session_id=default. Treat that as "no new reach was
-  // selected" and resume the active reach instead of clearing the workflow.
-  var browserReachId = getActiveReachIdFromBrowserSession();
-  activeAssignmentSessionAttributes = await safeGetActiveAssignmentSessionAttributes();
-
-  var sessionReachId = null;
-  if (activeAssignmentSessionAttributes) {
-    sessionReachId = cleanSessionValue(
-      activeAssignmentSessionAttributes[CONFIG.FIELD_SESSION_ACTIVE_REACH_ID]
-    );
-  }
-
-  // Prefer the browser session value here because it is written immediately
-  // when the user clicks a reach. The ArcGIS session-table update may lag by a
-  // moment if the Embed reloads quickly after the map selection changes.
-  if (browserReachId) {
-    currentReachId = browserReachId;
-    currentReachLoadedFromSession = true;
-
-    // Only use session workflow metadata if it belongs to the same active reach.
-    if (sessionReachId !== browserReachId) {
-      activeAssignmentSessionAttributes = null;
-    }
-
-    return browserReachId;
-  }
-
-  if (sessionReachId) {
-    currentReachId = sessionReachId;
-    currentReachLoadedFromSession = true;
-    saveActiveReachIdToBrowserSession(sessionReachId);
-    return sessionReachId;
-  }
-
-  return null;
-}
-
-function saveActiveReachIdToBrowserSession(reachId) {
-  if (!reachId) { return; }
-
-  try {
-    var sessionId = getSessionId ? getSessionId() : "default";
-    window.sessionStorage.setItem("measure_selection_active_reach_id_" + sessionId, cleanSessionValue(reachId));
-  } catch (error) {
-    console.warn("Could not write active reach ID to browser session storage.", error);
-  }
-}
-
-function getActiveReachIdFromBrowserSession() {
-  try {
-    var sessionId = getSessionId ? getSessionId() : "default";
-    return cleanSessionValue(window.sessionStorage.getItem("measure_selection_active_reach_id_" + sessionId)) || null;
-  } catch (error) {
-    console.warn("Could not read active reach ID from browser session storage.", error);
-    return null;
-  }
-}
-
-async function safeGetActiveAssignmentSessionAttributes() {
-  if (!isAssignmentSessionConfigured()) { return null; }
-
-  try {
-    return await queryAssignmentSessionAttributes(getSessionId());
-  } catch (error) {
-    console.warn("Assignment session table could not be read.", error);
-    return null;
-  }
-}
-
 function showCurrentReach() {
-  var reachId = getCurrentReachId();
+  var reachId = getReachIdFromUrl();
   var el = document.getElementById("reach-display");
 
   if (!el) { return; }
@@ -4218,13 +4125,13 @@ async function queryMeasureIdsForReach(reachId) {
 async function confirmSelection() {
   clearStatus();
 
-  var reachId = getCurrentReachId();
+  var reachId = getReachIdFromUrl();
   var keys = Object.keys(selected).sort(function(a, b) {
     return getMeasureNumber(a) - getMeasureNumber(b);
   });
 
   if (!reachId) {
-    setStatus("No active reach was found. Click a reach on the map/list to start the workflow.", "error");
+    setStatus("No reach_id was found in the URL. Open this page with ?reach_id=YOUR_REACH_ID.", "error");
     return;
   }
 
@@ -4944,6 +4851,134 @@ async function getReachProblemObjectIdFieldName() {
   return result.objectIdField || "OBJECTID";
 }
 
+
+/* ------------------------------------------------------------------
+   ACTIVE WORKFLOW HIGHLIGHT FUNCTIONS
+------------------------------------------------------------------ */
+
+async function safeSetActiveWorkflowReach(reachId) {
+  try {
+    return await setActiveWorkflowReach(reachId);
+  } catch (error) {
+    console.warn("Active workflow reach highlight could not be updated.", error);
+    return null;
+  }
+}
+
+async function setActiveWorkflowReach(reachId) {
+  if (!reachId) { return null; }
+  if (!isUrlConfigured(CONFIG.REACH_PROBLEM_LAYER_URL)) { return null; }
+  if (!CONFIG.FIELD_ACTIVE_WORKFLOW || !CONFIG.FIELD_ACTIVE_SESSION_ID || !CONFIG.FIELD_ACTIVE_WORKFLOW_AT) {
+    return null;
+  }
+
+  var sessionId = getSessionId();
+  var now = Date.now();
+  var objectIdFieldName = await getReachProblemObjectIdFieldName();
+  var currentObjectIds = await queryReachProblemObjectIdsForReach(reachId);
+
+  if (currentObjectIds.length === 0) {
+    throw new Error("No matching reach found while setting active workflow highlight for " + reachId + ".");
+  }
+
+  var currentSet = {};
+  currentObjectIds.forEach(function(objectId) {
+    currentSet[String(objectId)] = true;
+  });
+
+  var previouslyActiveObjectIds = await queryActiveWorkflowReachObjectIdsForSession(sessionId);
+  var features = [];
+
+  previouslyActiveObjectIds.forEach(function(objectId) {
+    if (currentSet[String(objectId)] === true) { return; }
+
+    var attributes = {};
+    attributes[objectIdFieldName] = objectId;
+    attributes[CONFIG.FIELD_ACTIVE_WORKFLOW] = CONFIG.ACTIVE_WORKFLOW_OFF_VALUE;
+    attributes[CONFIG.FIELD_ACTIVE_SESSION_ID] = "";
+    attributes[CONFIG.FIELD_ACTIVE_WORKFLOW_AT] = now;
+    features.push({ attributes: attributes });
+  });
+
+  currentObjectIds.forEach(function(objectId) {
+    var attributes = {};
+    attributes[objectIdFieldName] = objectId;
+    attributes[CONFIG.FIELD_ACTIVE_WORKFLOW] = CONFIG.ACTIVE_WORKFLOW_ON_VALUE;
+    attributes[CONFIG.FIELD_ACTIVE_SESSION_ID] = sessionId;
+    attributes[CONFIG.FIELD_ACTIVE_WORKFLOW_AT] = now;
+    features.push({ attributes: attributes });
+  });
+
+  if (features.length === 0) { return null; }
+
+  return updateReachProblemFeatures(features, "Active workflow reach highlight");
+}
+
+async function queryActiveWorkflowReachObjectIdsForSession(sessionId) {
+  var url = CONFIG.REACH_PROBLEM_LAYER_URL.replace(/\/$/, "") + "/query";
+  var where = CONFIG.FIELD_ACTIVE_WORKFLOW + " = " + CONFIG.ACTIVE_WORKFLOW_ON_VALUE +
+    " AND " + CONFIG.FIELD_ACTIVE_SESSION_ID + " = '" + escapeSqlLiteral(sessionId) + "'";
+
+  var formData = new FormData();
+  formData.append("f", "json");
+  formData.append("where", where);
+  formData.append("returnIdsOnly", "true");
+
+  if (CONFIG.REACH_PROBLEM_TOKEN) {
+    formData.append("token", CONFIG.REACH_PROBLEM_TOKEN);
+  }
+
+  var response = await fetch(url, {
+    method: "POST",
+    body: formData
+  });
+
+  if (!response.ok) {
+    throw new Error("HTTP error while querying active workflow reaches: " + response.status);
+  }
+
+  var result = await response.json();
+
+  if (result.error) {
+    throw new Error(result.error.message || "ArcGIS query error while querying active workflow reaches.");
+  }
+
+  return result.objectIds || [];
+}
+
+async function updateReachProblemFeatures(features, label) {
+  var url = CONFIG.REACH_PROBLEM_LAYER_URL.replace(/\/$/, "") + "/updateFeatures";
+  var formData = new FormData();
+  formData.append("f", "json");
+  formData.append("features", JSON.stringify(features));
+
+  if (CONFIG.REACH_PROBLEM_TOKEN) {
+    formData.append("token", CONFIG.REACH_PROBLEM_TOKEN);
+  }
+
+  var response = await fetch(url, {
+    method: "POST",
+    body: formData
+  });
+
+  if (!response.ok) {
+    throw new Error("HTTP error while updating reach/problem layer for " + label + ": " + response.status);
+  }
+
+  var result = await response.json();
+
+  if (result.error) {
+    throw new Error(result.error.message || "ArcGIS updateFeatures error while updating reach/problem layer for " + label + ".");
+  }
+
+  if (!allUpdatesSuccessful(result)) {
+    console.error(label + " updateFeatures result:", result);
+    throw new Error(buildGenericUpdateFeaturesErrorMessage(result, label + " update"));
+  }
+
+  return result;
+}
+
 function getAssignmentCountsForCurrentState() {
   var total = assignmentRecords.length;
   var assigned = 0;
@@ -5375,40 +5410,6 @@ async function upsertAssignmentSession(attributes) {
   return addAssignmentSessionRow(attributes);
 }
 
-async function queryAssignmentSessionAttributes(sessionId) {
-  var url = CONFIG.ASSIGNMENT_SESSION_TABLE_URL.replace(/\/$/, "") + "/query";
-  var where = CONFIG.FIELD_SESSION_ID + " = '" + escapeSqlLiteral(sessionId) + "'";
-
-  var formData = new FormData();
-  formData.append("f", "json");
-  formData.append("where", where);
-  formData.append("outFields", "*");
-  formData.append("returnGeometry", "false");
-  formData.append("resultRecordCount", "1");
-
-  if (CONFIG.ASSIGNMENT_SESSION_TOKEN) {
-    formData.append("token", CONFIG.ASSIGNMENT_SESSION_TOKEN);
-  }
-
-  var response = await fetch(url, { method: "POST", body: formData });
-
-  if (!response.ok) {
-    throw new Error("HTTP error while reading assignment session table: " + response.status);
-  }
-
-  var result = await response.json();
-
-  if (result.error) {
-    throw new Error(result.error.message || "ArcGIS query error from assignment session table.");
-  }
-
-  if (!result.features || result.features.length === 0) {
-    return null;
-  }
-
-  return result.features[0].attributes || null;
-}
-
 async function queryAssignmentSessionObjectIds(sessionId) {
   var url = CONFIG.ASSIGNMENT_SESSION_TABLE_URL.replace(/\/$/, "") + "/query";
   var where = CONFIG.FIELD_SESSION_ID + " = '" + escapeSqlLiteral(sessionId) + "'";
@@ -5670,7 +5671,7 @@ function goBackToRefinement() {
   refinementLayout.classList.remove("hidden");
 
   activeAssignmentGroup = null;
-  safeUpdateAssignmentSessionRefinement(getCurrentReachId());
+  safeUpdateAssignmentSessionRefinement(getReachIdFromUrl());
   refreshCheckedStates();
   updateSelectedList();
 
@@ -5781,7 +5782,7 @@ function openAssignmentGroup(group) {
   }
 
   renderAssignmentToolPanel(group, records, summary, toolPanel);
-  safeUpdateAssignmentSessionForGroup(getCurrentReachId(), group, records);
+  safeUpdateAssignmentSessionForGroup(getReachIdFromUrl(), group, records);
 }
 
 function getEditToolLabelForAssignmentGroup(group, sample) {
@@ -5848,7 +5849,7 @@ async function confirmActiveGroupAssignment() {
 
   try {
     await updateSelectedMeasureAssignmentRows(recordsToUpdate, targetFeatureId, assignedLayer);
-    await updateReachAssessmentStatusForCurrentState(getCurrentReachId(), group);
+    await updateReachAssessmentStatusForCurrentState(getReachIdFromUrl(), group);
     setStatus("Assigned " + recordsToUpdate.length + " measure(s) in " + group + ". Reach assessment progress was updated.", "success");
 
     var nextPendingGroup = findNextPendingAssignmentGroup();
@@ -5857,7 +5858,7 @@ async function confirmActiveGroupAssignment() {
       renderAssignmentDashboard();
     } else {
       activeAssignmentGroup = group;
-      await safeUpdateAssignmentSessionCompleted(getCurrentReachId());
+      await safeUpdateAssignmentSessionCompleted(getReachIdFromUrl());
       renderAssignmentDashboard();
     }
 
