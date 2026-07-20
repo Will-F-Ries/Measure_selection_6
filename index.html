@@ -243,7 +243,7 @@ header h1 {
   background: #f8fbfd;
   border: 1px solid #d0dce8;
   border-radius: 8px;
-  margin: 8px 14px 10px 14px;
+  margin: 8px 14px 18px 14px;
   padding: 10px 14px;
   flex-shrink: 0;
 }
@@ -474,6 +474,17 @@ header h1 {
 .assignment-status-badge.pending { background: #fee2e2; color: #991b1b; }
 .assignment-status-badge.unclassified { background: #e5e7eb; color: #374151; }
 
+.assignment-measure-instruction {
+  margin-top: 6px;
+  padding: 6px 8px;
+  background: #fff7ed;
+  border: 1px solid #fdba74;
+  border-radius: 6px;
+  font-size: 0.74rem;
+  color: #9a3412;
+  line-height: 1.4;
+}
+
 .tool-card {
   border: 1px solid #d0dce8;
   border-radius: 8px;
@@ -518,6 +529,57 @@ header h1 {
   gap: 10px;
   background: white;
   flex-shrink: 0;
+}
+
+.assignment-dashboard-header-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.back-button:disabled {
+  color: #aab8c5;
+  border-color: #d0dce8;
+  cursor: not-allowed;
+}
+
+.back-button:disabled:hover {
+  background: white;
+}
+
+/* ==================================================================
+   SUMMARY PANEL (shown once every group is complete)
+   ================================================================== */
+.summary-panel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  background: white;
+}
+
+.summary-group {
+  border: 1px solid #d0dce8;
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  background: #f8fbfd;
+}
+
+.summary-group-name {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: #2c3e50;
+  margin-bottom: 4px;
+}
+
+.summary-group-counts {
+  font-size: 0.78rem;
+  color: #4a6070;
+  line-height: 1.5;
+}
+
+.summary-group-counts strong {
+  color: #1187a7;
 }
 
 .assignment-dashboard-title {
@@ -611,13 +673,16 @@ header h1 {
 <div id="assignment-dashboard" class="assignment-dashboard hidden">
   <div class="assignment-dashboard-header">
     <div class="assignment-dashboard-title">Assignment workflow</div>
-    <button class="back-button" type="button" onclick="goBackToRefinement()">Back to selected measures</button>
+    <div class="assignment-dashboard-header-actions">
+      <button class="back-button" type="button" onclick="goBackToRefinement()">Back to selected measures</button>
+    </div>
   </div>
   <div id="assignment-tabs" class="assignment-tabs"></div>
-  <div class="assignment-body">
+  <div class="assignment-body" id="assignment-body">
     <div id="assignment-list-panel" class="assignment-list-panel"></div>
     <div id="assignment-tool-panel" class="assignment-tool-panel"></div>
   </div>
+  <div id="summary-panel" class="summary-panel hidden"></div>
 </div>
 
 <script>
@@ -658,12 +723,14 @@ var COUNTRY_CONFIGS = {
     DAM_MEASURES_LAYER_URL: "https://iwah-public.boku.ac.at/server/rest/services/Hosted/Dam_Measures_Updated/FeatureServer/0"
   },
   "SK": {
-    // TODO: replace these 5 placeholders once the SK layers/tables exist in ArcGIS Online.
-    REACH_PROBLEM_LAYER_URL: "PASTE_SK_REACH_PROBLEM_LAYER_URL_HERE",
-    SELECTED_MEASURES_TABLE_URL: "PASTE_SK_SELECTED_MEASURES_TABLE_URL_HERE",
+    // TODO: replace MEASURE_STATUS_LAYER_URL once that layer exists in ArcGIS Online.
+    REACH_PROBLEM_LAYER_URL: "https://iwah-public.boku.ac.at/server/rest/services/Hosted/SK_test/FeatureServer/0",
+    SELECTED_MEASURES_TABLE_URL: "https://iwah-public.boku.ac.at/server/rest/services/Hosted/Reach_Selected_Measures_SA/FeatureServer/0",
     MEASURE_STATUS_LAYER_URL: "PASTE_SK_MEASURE_STATUS_LAYER_URL_HERE",
-    ASSIGNMENT_SESSION_TABLE_URL: "PASTE_SK_ASSIGNMENT_SESSION_TABLE_URL_HERE",
-    DAM_MEASURES_LAYER_URL: "PASTE_SK_DAM_MEASURES_LAYER_URL_HERE"
+    // Shared across all countries - see comments on ASSIGNMENT_SESSION_TABLE_URL
+    // and DAM_MEASURES_LAYER_URL in the CZ block above for why.
+    ASSIGNMENT_SESSION_TABLE_URL: "https://iwah-public.boku.ac.at/server/rest/services/Hosted/Measure_Assignment_Session/FeatureServer/0",
+    DAM_MEASURES_LAYER_URL: "https://iwah-public.boku.ac.at/server/rest/services/Hosted/Dam_Measures_Updated/FeatureServer/0"
   }
 };
 
@@ -719,7 +786,6 @@ var CONFIG = {
   // even when the map selection changes while the user edits dikes/groynes/barriers.
   ASSIGNMENT_SESSION_TABLE_URL: "https://iwah-public.boku.ac.at/server/rest/services/Hosted/Measure_Assignment_Session/FeatureServer/0",
   ASSIGNMENT_SESSION_TOKEN: "",
-  DEFAULT_SESSION_ID: "default",
   FIELD_SESSION_ID: "session_id",
   FIELD_SESSION_ACTIVE_REACH_ID: "active_reach_id",
   FIELD_SESSION_ACTIVE_ASSIGNMENT_GROUP: "active_assignment_group",
@@ -730,6 +796,15 @@ var CONFIG = {
   FIELD_SESSION_ACTIVE_EDIT_TOOL: "active_edit_tool",
   FIELD_SESSION_ACTIVE_MEASURE_IDS: "active_measure_ids",
   FIELD_SESSION_ACTIVE_MEASURE_COUNT: "active_measure_count",
+  // Only needed if ASSIGNMENT_SESSION_TABLE_URL is the SAME table for
+  // every country (shared table). Records which country a session row
+  // belongs to, since the table itself no longer implies the country.
+  FIELD_SESSION_COUNTRY: "country",
+  // A session row is considered stale (abandoned) if it hasn't been
+  // updated in this many minutes. Cleaned up opportunistically whenever
+  // anyone loads the tool - not a guaranteed real-time removal, but
+  // reliable regardless of how the old session actually ended.
+  SESSION_STALE_MINUTES: 30,
 
   // Dam/barrier point layer used for automatic assignment of selected
   // dam/barrier measures D4A_001-D4A_014, D4A_027-D4A_038 and D4A_052-D4A_057.
@@ -1183,6 +1258,7 @@ initialise();
 
 async function initialise() {
   showCurrentReach();
+  safeCleanupStaleAssignmentSessions();
 
   var reachId = getReachIdFromUrl();
 
@@ -1208,8 +1284,8 @@ async function initialise() {
     setStatus("Loading problems for reach " + reachId + "...", "");
 
     reachProblemAttributes = await queryReachProblemAttributes(reachId);
-    currentReachIsImpounded = getReachImpoundmentStatus(reachProblemAttributes);
-    currentReachHasBarrierContext = getReachBarrierContextStatus(reachProblemAttributes);
+    currentReachIsImpounded = getContextAnswer("impounded", reachProblemAttributes);
+    currentReachHasBarrierContext = getContextAnswer("barrier", reachProblemAttributes);
 
     activeProblemIds = getActiveProblemIdsFromAttributes(reachProblemAttributes);
     activeProblemDetails = getProblemDetails(activeProblemIds);
@@ -2478,8 +2554,16 @@ async function setActiveWorkflowReach(reachId) {
 
 async function queryActiveWorkflowReachObjectIdsForSession(sessionId) {
   var url = CONFIG.REACH_PROBLEM_LAYER_URL.replace(/\/$/, "") + "/query";
-  var where = CONFIG.FIELD_ACTIVE_WORKFLOW + " = " + CONFIG.ACTIVE_WORKFLOW_ON_VALUE +
-    " AND " + CONFIG.FIELD_ACTIVE_SESSION_ID + " = '" + escapeSqlLiteral(sessionId) + "'";
+  // Intentionally NOT filtering by session_id here. sessionStorage does not
+  // persist reliably inside the sandboxed Embed widget iframe used by
+  // Experience Builder, so a fresh session_id can be generated on nearly
+  // every load - matching only "this session's" previous row would then
+  // never find the actual previously active reach, leaving it stuck on
+  // active_workflow = 1 forever. Since the tool now treats "active" as a
+  // single global slot (most-recently-activated reach, see the Sidearm
+  // Arcade matching logic), we simply deactivate whatever is currently
+  // marked active, regardless of which session set it.
+  var where = CONFIG.FIELD_ACTIVE_WORKFLOW + " = " + CONFIG.ACTIVE_WORKFLOW_ON_VALUE;
 
   var formData = new FormData();
   formData.append("f", "json");
@@ -2561,17 +2645,40 @@ function getAssignmentCountsForCurrentState() {
   };
 }
 
+/* ------------------------------------------------------------------
+   ASSESSED-BY
+
+   Priority:
+     1. URL parameter, if explicitly set (e.g. ?assessed_by=sabina)
+     2. Previously entered value for this browser tab (sessionStorage)
+     3. One-time prompt asking the user for their name
+
+   Used for FIELD_ASSESSED_BY on confirm (who assessed this reach).
+   This does NOT verify identity - it's a simple, self-reported label.
+------------------------------------------------------------------ */
+
 function getAssessedByFromUrl() {
   var params = new URLSearchParams(window.location.search);
-  var value =
+  var fromUrl =
     params.get("assessed_by") ||
     params.get("user") ||
     params.get("username") ||
     params.get("assessor");
 
-  if (!value) { return ""; }
+  if (fromUrl) { return cleanSessionValue(fromUrl); }
 
-  return String(value).replace(/\u00a0/g, " ").trim();
+  var storageKey = "d4a_assessed_by";
+  var stored = sessionStorage.getItem(storageKey);
+  if (stored) { return stored; }
+
+  var typed = window.prompt("Please enter your name (used to track who assessed this reach):");
+  var cleaned = cleanSessionValue(typed);
+
+  if (cleaned) {
+    sessionStorage.setItem(storageKey, cleaned);
+  }
+
+  return cleaned;
 }
 
 function buildGenericUpdateFeaturesErrorMessage(result, prefix) {
@@ -2869,15 +2976,83 @@ async function queryMeasureStatusObjectIdsForReach(reachId) {
    ASSIGNMENT SESSION TABLE
 ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------
+   SESSION ID
+
+   Priority:
+     1. URL parameter, if someone deliberately set one (e.g. for testing)
+     2. Auto-generated ID, stored per browser tab (sessionStorage), so
+        many concurrent users each get their own unique session
+        automatically, without anyone having to configure it manually
+        in the Embed widget.
+------------------------------------------------------------------ */
+
 function getSessionId() {
   var params = new URLSearchParams(window.location.search);
-  return cleanSessionValue(
-    params.get("session_id") ||
-    params.get("Session_ID") ||
-    params.get("SESSION_ID") ||
-    CONFIG.DEFAULT_SESSION_ID ||
-    "default"
-  );
+  var fromUrl = params.get("session_id") || params.get("Session_ID") || params.get("SESSION_ID");
+
+  if (fromUrl) { return cleanSessionValue(fromUrl); }
+
+  var storageKey = "d4a_session_id";
+  var stored = sessionStorage.getItem(storageKey);
+  if (stored) { return stored; }
+
+  var generated = "session_" + Date.now() + "_" + Math.random().toString(36).slice(2, 8);
+  sessionStorage.setItem(storageKey, generated);
+  return generated;
+}
+
+/* ------------------------------------------------------------------
+   STALE SESSION CLEANUP
+
+   Runs on every page load. Removes session rows that haven't been
+   updated in a while (default 30 min), regardless of how the
+   previous session ended (closed tab, crash, lost connection).
+   This is the reliable cleanup mechanism - see the pagehide listener
+   at the end of this file for a best-effort "immediate" cleanup on a
+   clean tab close.
+------------------------------------------------------------------ */
+
+async function safeCleanupStaleAssignmentSessions() {
+  try {
+    await cleanupStaleAssignmentSessions();
+  } catch (error) {
+    console.warn("Stale session cleanup failed.", error);
+  }
+}
+
+async function cleanupStaleAssignmentSessions() {
+  if (!isAssignmentSessionConfigured()) { return; }
+
+  var staleBefore = Date.now() - (CONFIG.SESSION_STALE_MINUTES * 60 * 1000);
+  var url = CONFIG.ASSIGNMENT_SESSION_TABLE_URL.replace(/\/$/, "") + "/query";
+  var where = CONFIG.FIELD_SESSION_UPDATED_AT + " < " + staleBefore;
+
+  var formData = new FormData();
+  formData.append("f", "json");
+  formData.append("where", where);
+  formData.append("returnIdsOnly", "true");
+
+  if (CONFIG.ASSIGNMENT_SESSION_TOKEN) {
+    formData.append("token", CONFIG.ASSIGNMENT_SESSION_TOKEN);
+  }
+
+  var response = await fetch(url, { method: "POST", body: formData });
+  if (!response.ok) { return; }
+
+  var result = await response.json();
+  if (result.error || !result.objectIds || result.objectIds.length === 0) { return; }
+
+  var deleteUrl = CONFIG.ASSIGNMENT_SESSION_TABLE_URL.replace(/\/$/, "") + "/deleteFeatures";
+  var deleteFormData = new FormData();
+  deleteFormData.append("f", "json");
+  deleteFormData.append("objectIds", result.objectIds.join(","));
+
+  if (CONFIG.ASSIGNMENT_SESSION_TOKEN) {
+    deleteFormData.append("token", CONFIG.ASSIGNMENT_SESSION_TOKEN);
+  }
+
+  await fetch(deleteUrl, { method: "POST", body: deleteFormData });
 }
 
 function cleanSessionValue(value) {
@@ -2946,6 +3121,7 @@ function buildBaseAssignmentSessionAttributes(reachId, workflowStatus) {
   attributes[CONFIG.FIELD_SESSION_ACTIVE_REACH_ID] = cleanSessionValue(reachId);
   attributes[CONFIG.FIELD_SESSION_WORKFLOW_STATUS] = workflowStatus;
   attributes[CONFIG.FIELD_SESSION_UPDATED_AT] = Date.now();
+  attributes[CONFIG.FIELD_SESSION_COUNTRY] = activeCountryCode;
   return attributes;
 }
 
@@ -2959,8 +3135,14 @@ async function safeUpsertAssignmentSession(attributes) {
 }
 
 async function upsertAssignmentSession(attributes) {
-  var sessionId = attributes[CONFIG.FIELD_SESSION_ID] || getSessionId();
-  var objectIds = await queryAssignmentSessionObjectIds(sessionId);
+  // Keyed by country, not session_id: session_id can change unexpectedly
+  // between calls (sessionStorage does not persist reliably inside the
+  // sandboxed Embed widget iframe), so using it as the lookup key would
+  // create a new row every time instead of updating the existing one.
+  // Country is stable for the whole time a given country's tool is open,
+  // and naturally keeps CZ and SK from overwriting each other's row in
+  // this shared table.
+  var objectIds = await queryAssignmentSessionObjectIdsForCountry(activeCountryCode);
 
   if (objectIds.length > 0) {
     var info = await getAssignmentSessionTableInfo();
@@ -2972,9 +3154,9 @@ async function upsertAssignmentSession(attributes) {
   return addAssignmentSessionRow(attributes);
 }
 
-async function queryAssignmentSessionObjectIds(sessionId) {
+async function queryAssignmentSessionObjectIdsForCountry(countryCode) {
   var url = CONFIG.ASSIGNMENT_SESSION_TABLE_URL.replace(/\/$/, "") + "/query";
-  var where = CONFIG.FIELD_SESSION_ID + " = '" + escapeSqlLiteral(sessionId) + "'";
+  var where = CONFIG.FIELD_SESSION_COUNTRY + " = '" + escapeSqlLiteral(countryCode) + "'";
 
   var formData = new FormData();
   formData.append("f", "json");
@@ -3170,41 +3352,66 @@ function isBarrierOnlyRule(rule) {
   return false;
 }
 
-function getReachBarrierContextStatus(attributes) {
-  // Priority:
-  // 1. URL parameter override, e.g. ?has_barrier=yes
-  // 2. Saved answer in the reach/problem layer field filter_barrier_answer
-  // 3. Unknown/null, so the user has to answer the question
-  var fromUrl = getBarrierContextFromUrl();
-  if (fromUrl !== null) { return fromUrl; }
+/* ------------------------------------------------------------------
+   CONTEXT FILTER ANSWERS (impounded / barrier)
 
-  if (attributes && CONFIG.FIELD_FILTER_BARRIER_ANSWER) {
-    var savedValue = getAttributeCaseInsensitive(attributes, CONFIG.FIELD_FILTER_BARRIER_ANSWER);
-    var parsedSavedValue = parseYesNoContextValue(savedValue);
-    if (parsedSavedValue !== null) { return parsedSavedValue; }
+   Both questions use the same yes/no logic and the same priority
+   order for where the answer comes from:
+     1. URL parameter override (e.g. ?is_impounded=yes)
+     2. Previously saved answer on the reach layer
+     3. null = unanswered, user must click Yes/No
+
+   The "impounded" question intentionally has no extra fallback field
+   (e.g. from a problem-matrix column) - if a reach has never been
+   answered, the user simply answers it once. This keeps the reach
+   layer schema minimal: only filter_impounded_answer and
+   filter_barrier_answer are required per country.
+------------------------------------------------------------------ */
+
+var CONTEXT_QUESTIONS = {
+  impounded: {
+    urlParams: ["is_impounded", "impounded", "Impounded", "IMPOUNDED"],
+    savedField: CONFIG.FIELD_FILTER_IMPOUNDED_ANSWER
+  },
+  barrier: {
+    urlParams: ["has_barrier", "barrier", "Barrier", "HAS_BARRIER"],
+    savedField: CONFIG.FIELD_FILTER_BARRIER_ANSWER
   }
+};
 
-  return null;
-}
-
-function getBarrierContextFromUrl() {
-  var params = new URLSearchParams(window.location.search);
-  var value =
-    params.get("has_barrier") ||
-    params.get("barrier") ||
-    params.get("Barrier") ||
-    params.get("HAS_BARRIER");
-
-  return parseYesNoContextValue(value);
-}
-
-function parseYesNoContextValue(value) {
+function parseYesNoValue(value) {
   if (value === null || value === undefined || value === "") { return null; }
 
   var text = String(value).replace(/\u00a0/g, " ").trim().toLowerCase();
 
   if (["1", "yes", "y", "true", "barrier", "impounded"].indexOf(text) !== -1) { return true; }
   if (["0", "no", "n", "false", "none", "no_barrier", "not_impounded", "not impounded", "free_flowing", "free-flowing"].indexOf(text) !== -1) { return false; }
+
+  return null;
+}
+
+function getYesNoFromUrl(paramNames) {
+  var params = new URLSearchParams(window.location.search);
+
+  for (var i = 0; i < paramNames.length; i++) {
+    var value = params.get(paramNames[i]);
+    if (value !== null && value !== "") { return parseYesNoValue(value); }
+  }
+
+  return null;
+}
+
+// questionKey is "impounded" or "barrier".
+function getContextAnswer(questionKey, attributes) {
+  var question = CONTEXT_QUESTIONS[questionKey];
+
+  var fromUrl = getYesNoFromUrl(question.urlParams);
+  if (fromUrl !== null) { return fromUrl; }
+
+  if (attributes && question.savedField) {
+    var saved = parseYesNoValue(getAttributeCaseInsensitive(attributes, question.savedField));
+    if (saved !== null) { return saved; }
+  }
 
   return null;
 }
@@ -3337,6 +3544,15 @@ function openAssignmentGroup(group) {
       if (record.keep === false) {
         item.classList.add("unkept");
       }
+
+      var isPending = record.assignment_status === CONFIG.ASSIGNMENT_STATUS_PENDING || record.assignment_status === CONFIG.ASSIGNMENT_STATUS_UNCLASSIFIED;
+      var instructionHtml = "";
+
+      if (isPending && GROUPS_WITH_INLINE_EDIT_INSTRUCTION.indexOf(group) !== -1) {
+        var toolLabel = getEditToolLabelForAssignmentGroup(group, record);
+        instructionHtml = '<div class="assignment-measure-instruction">Please use the ' + escapeHtml(toolLabel) + ' to assign this measure on the map.</div>';
+      }
+
       item.innerHTML =
         '<div class="assignment-measure-head">' +
           '<input type="checkbox" class="assignment-keep-checkbox"' + (record.keep !== false ? ' checked' : '') + '>' +
@@ -3344,7 +3560,7 @@ function openAssignmentGroup(group) {
           '<span class="measure-name">' + escapeHtml(record.measure_name) + '</span>' +
           '<span class="assignment-status-badge ' + escapeHtml(record.assignment_status) + '">' + escapeHtml(record.assignment_status) + '</span>' +
         '</div>' +
-        '';
+        instructionHtml;
 
       var checkbox = item.querySelector(".assignment-keep-checkbox");
       checkbox.addEventListener("click", function(event) {
@@ -3373,11 +3589,6 @@ function getEditToolLabelForAssignmentGroup(group, sample) {
   return group + " edit tool";
 }
 
-function getAssignmentInstructionText(group, sample) {
-  var toolLabel = getEditToolLabelForAssignmentGroup(group, sample);
-  return "Please use the " + toolLabel + " to assign the measures on the map and then click the button below to confirm.";
-}
-
 function renderAssignmentToolPanel(group, records, summary, panel) {
   var pendingRecords = records.filter(function(record) {
     return record.assignment_status === CONFIG.ASSIGNMENT_STATUS_PENDING || record.assignment_status === CONFIG.ASSIGNMENT_STATUS_UNCLASSIFIED;
@@ -3385,27 +3596,34 @@ function renderAssignmentToolPanel(group, records, summary, panel) {
 
   if (pendingRecords.length === 0) {
     var nextGroupForCompleted = findNextGroupInOrderAfter(group);
+    var isEverythingComplete = !nextGroupForCompleted && allAssignmentGroupsComplete();
+
+    var actionButtonHtml;
+    if (nextGroupForCompleted) {
+      actionButtonHtml = '<button class="confirm-button" onclick="goToGroup(\'' + escapeHtml(nextGroupForCompleted) + '\')">Next measure group</button>';
+    } else if (isEverythingComplete) {
+      actionButtonHtml = '<button class="confirm-button" onclick="showSummaryPanel()">View Summary</button>';
+    } else {
+      actionButtonHtml = '<button class="confirm-button" disabled>No more groups</button>';
+    }
 
     panel.innerHTML =
       '<div class="tool-card">' +
         '<div class="assignment-title">Group complete</div>' +
         '<div class="tool-hint">All selected measures in this group are already assigned.</div>' +
         '<div class="context-actions">' +
-          '<button class="confirm-button" onclick="goToGroup(\'' + escapeHtml(nextGroupForCompleted || "") + '\')"' + (nextGroupForCompleted ? '' : ' disabled') + '>' +
-            (nextGroupForCompleted ? "Next measure group" : "No more groups") +
-          '</button>' +
+          actionButtonHtml +
         '</div>' +
       '</div>';
     return;
   }
 
-  var sample = pendingRecords[0];
   var nextGroup = findNextPendingAssignmentGroupAfter(group);
 
   panel.innerHTML =
     '<div class="tool-card">' +
-      '<div class="assignment-title">Assign pending ' + escapeHtml(group) + '</div>' +
-      '<div class="tool-hint"><strong>' + escapeHtml(getAssignmentInstructionText(group, sample)) + '</strong></div>' +
+      '<div class="assignment-title">' + escapeHtml(group) + '</div>' +
+      '<div class="tool-hint">Once all measures above have been assigned on the map, confirm below.</div>' +
       '<div class="context-actions">' +
         '<button class="confirm-button" onclick="confirmActiveGroupAssignment()">Confirm this group assignment</button>' +
       '</div>' +
@@ -3583,6 +3801,150 @@ function getAssignmentGroupOrder(group) {
 }
 
 /* ------------------------------------------------------------------
+   GEOMETRY LAYERS (drawn features per assignment_group)
+
+   Maps each assignment_group to the layer where users actually draw
+   its geometries, so the summary page can count how many features
+   exist for the current reach - independent of what our own tool
+   knows from Reach_Selected_Measures (which only tracks confirmation
+   status, not the geometry itself).
+
+   Add one entry per category as its layer + reach-linking (Arcade
+   calculated expression or attribute rule) is set up. Categories
+   without an entry here still show their measure count in the
+   summary, just without a "geometries drawn" count.
+------------------------------------------------------------------ */
+
+var GEOMETRY_LAYERS = {
+  "Sidearm Measures": {
+    url: "https://iwah-public.boku.ac.at/server/rest/services/Hosted/Line_measures_dev/FeatureServer/52",
+    reachIdField: "D4A_ID"
+  }
+};
+
+// Only these groups currently show the inline "Please use the X edit
+// tool..." instruction next to each pending measure. Dam and Barrier
+// Measures is intentionally excluded - it's handled by automatic
+// barrier-point matching at confirm time (autoAssignDamMeasuresToBarrierLayer),
+// not by a manual drawing instruction. Add a group here once its
+// drawing workflow + reach linking is set up and tested.
+var GROUPS_WITH_INLINE_EDIT_INSTRUCTION = [
+  "Dike Measures",
+  "Groyne Measures",
+  "Sidearm Measures"
+];
+
+async function getDrawnGeometryCountForGroup(group, reachId) {
+  var layerInfo = GEOMETRY_LAYERS[group];
+  if (!layerInfo || !isUrlConfigured(layerInfo.url)) {
+    return { status: "not_configured", count: null, errorMessage: null };
+  }
+
+  try {
+    var url = layerInfo.url.replace(/\/$/, "") + "/query";
+    var where = layerInfo.reachIdField + " = '" + escapeSqlLiteral(reachId) + "'";
+
+    var formData = new FormData();
+    formData.append("f", "json");
+    formData.append("where", where);
+    formData.append("returnCountOnly", "true");
+
+    if (layerInfo.token) {
+      formData.append("token", layerInfo.token);
+    }
+
+    var response = await fetch(url, { method: "POST", body: formData });
+    if (!response.ok) {
+      return { status: "error", count: null, errorMessage: "HTTP error " + response.status };
+    }
+
+    var result = await response.json();
+    if (result.error) {
+      console.warn("Could not count drawn geometries for " + group + ":", result.error);
+      return { status: "error", count: null, errorMessage: result.error.message || "ArcGIS query error" };
+    }
+
+    if (typeof result.count !== "number") {
+      return { status: "error", count: null, errorMessage: "Unexpected response from layer (no count returned)" };
+    }
+
+    return { status: "ok", count: result.count, errorMessage: null };
+
+  } catch (error) {
+    console.warn("Could not count drawn geometries for " + group + ".", error);
+    return { status: "error", count: null, errorMessage: error.message || "Network error" };
+  }
+}
+
+/* ------------------------------------------------------------------
+   SUMMARY PANEL
+
+   Shown once every assignment_group has zero pending/unclassified
+   measures left. Lists, per group: how many measures were selected,
+   how many are assigned, and - where a GEOMETRY_LAYERS entry exists -
+   how many geometries were actually drawn for this reach in that
+   layer.
+------------------------------------------------------------------ */
+
+function allAssignmentGroupsComplete() {
+  return findNextPendingAssignmentGroup() === null;
+}
+
+
+
+async function showSummaryPanel() {
+  if (!allAssignmentGroupsComplete()) { return; }
+
+  document.getElementById("assignment-tabs").classList.add("hidden");
+  document.getElementById("assignment-body").classList.add("hidden");
+  document.getElementById("summary-panel").classList.remove("hidden");
+
+  var panel = document.getElementById("summary-panel");
+  panel.innerHTML = '<div class="empty-state">Loading summary...</div>';
+
+  var groups = getAssignmentGroupsInOrder();
+  var reachId = getReachIdFromUrl();
+
+  var rows = await Promise.all(groups.map(async function(group) {
+    var summary = getAssignmentGroupSummary(group);
+    var drawnResult = await getDrawnGeometryCountForGroup(group, reachId);
+    return { group: group, summary: summary, drawnResult: drawnResult };
+  }));
+
+  panel.innerHTML =
+    '<div class="assignment-title">Reach summary</div>' +
+    '<div class="assignment-summary">All assignment groups for reach ' + escapeHtml(reachId) + ' are complete.</div>' +
+    '<button class="back-button" type="button" onclick="hideSummaryPanel()" style="margin-bottom: 14px;">Back to assignment workflow</button>';
+
+  rows.forEach(function(row) {
+    if (row.summary.total === 0) { return; }
+
+    var el = document.createElement("div");
+    el.className = "summary-group";
+
+    var countsText = '<strong>' + row.summary.assigned + '</strong> measure(s) assigned';
+
+    if (row.drawnResult.status === "ok") {
+      countsText += '<br><strong>' + row.drawnResult.count + '</strong> geometry/geometries drawn for this reach';
+    } else if (row.drawnResult.status === "error") {
+      countsText += '<br><span style="color:#c0392b;">Could not check drawn geometries (' + escapeHtml(row.drawnResult.errorMessage) + ')</span>';
+    }
+
+    el.innerHTML =
+      '<div class="summary-group-name">' + escapeHtml(row.group) + '</div>' +
+      '<div class="summary-group-counts">' + countsText + '</div>';
+
+    panel.appendChild(el);
+  });
+}
+
+function hideSummaryPanel() {
+  document.getElementById("summary-panel").classList.add("hidden");
+  document.getElementById("assignment-tabs").classList.remove("hidden");
+  document.getElementById("assignment-body").classList.remove("hidden");
+}
+
+/* ------------------------------------------------------------------
    HELPERS
 ------------------------------------------------------------------ */
 
@@ -3735,83 +4097,8 @@ function isAutoAssignRule(rule) {
   return autoValue === 1 || autoValue === "1" || autoValue === true || mode === "automatic";
 }
 
-function filterMeasureIdsByImpoundmentRule(measureIds, isImpounded) {
-  if (!CONFIG.USE_IMPOUNDMENT_FILTER) { return measureIds; }
-
-  // If impoundment status is unknown, keep all measures rather than hiding possibly relevant options.
-  if (isImpounded === null || isImpounded === undefined) { return measureIds; }
-
-  return measureIds.filter(function(id) {
-    var rule = getAssignmentRuleForMeasure(id);
-
-    if (!rule) { return true; }
-
-    if (isImpoundmentOnlyRule(rule) && isImpounded === false) {
-      return false;
-    }
-
-    return true;
-  });
-}
-
 function isImpoundmentOnlyRule(rule) {
   return cleanRuleValue(rule.impoundment).toLowerCase() === "yes";
-}
-
-function getReachImpoundmentStatus(attributes) {
-  // Priority:
-  // 1. URL parameter override, e.g. ?is_impounded=yes
-  // 2. Saved answer in the reach/problem layer field filter_impounded_answer
-  // 3. Optional reach attribute is_impounded
-  // 4. Unknown/null, so the user has to answer the question
-  var fromUrl = getImpoundmentStatusFromUrl();
-
-  if (fromUrl !== null) { return fromUrl; }
-
-  if (attributes && CONFIG.FIELD_FILTER_IMPOUNDED_ANSWER) {
-    var savedValue = getAttributeCaseInsensitive(attributes, CONFIG.FIELD_FILTER_IMPOUNDED_ANSWER);
-    var parsedSavedValue = parseImpoundmentValue(savedValue);
-    if (parsedSavedValue !== null) { return parsedSavedValue; }
-  }
-
-  if (!attributes || !CONFIG.FIELD_REACH_IS_IMPOUNDED) { return null; }
-
-  var impoundedAttributeValue = getAttributeCaseInsensitive(attributes, CONFIG.FIELD_REACH_IS_IMPOUNDED);
-
-  if (impoundedAttributeValue === undefined) {
-    return null;
-  }
-
-  return parseImpoundmentValue(impoundedAttributeValue);
-}
-
-function getImpoundmentStatusFromUrl() {
-  var params = new URLSearchParams(window.location.search);
-  var value =
-    params.get("is_impounded") ||
-    params.get("impounded") ||
-    params.get("Impounded") ||
-    params.get("IMPOUNDED");
-
-  if (value === null || value === undefined || value === "") { return null; }
-
-  return parseImpoundmentValue(value);
-}
-
-function parseImpoundmentValue(value) {
-  if (value === null || value === undefined) { return null; }
-
-  var text = String(value).trim().toLowerCase();
-
-  if (["1", "yes", "y", "true", "impounded"].indexOf(text) !== -1) {
-    return true;
-  }
-
-  if (["0", "no", "n", "false", "not_impounded", "not impounded", "free_flowing", "free-flowing"].indexOf(text) !== -1) {
-    return false;
-  }
-
-  return null;
 }
 
 function getBarrierDisplayText() {
@@ -3965,6 +4252,32 @@ function normalizeMeasureId(value) {
 function escapeSqlLiteral(value) {
   return String(value).replaceAll("'", "''");
 }
+
+/* ------------------------------------------------------------------
+   BEST-EFFORT CLEANUP ON TAB CLOSE
+
+   Attempts to remove this session's own row immediately when the tab
+   is closed cleanly. Uses sendBeacon because normal fetch() requests
+   can be cancelled mid-flight when a page unloads - not guaranteed,
+   but works for the common "closed the tab normally" case. The stale
+   cleanup above is what guarantees eventual removal regardless.
+------------------------------------------------------------------ */
+
+window.addEventListener("pagehide", function() {
+  if (!isAssignmentSessionConfigured()) { return; }
+
+  // Keyed by country here too, consistent with upsertAssignmentSession -
+  // session_id is not reliable across reloads in this embedded context.
+  var url = CONFIG.ASSIGNMENT_SESSION_TABLE_URL.replace(/\/$/, "") + "/deleteFeatures";
+  var formData = new FormData();
+  formData.append("f", "json");
+  formData.append("where", CONFIG.FIELD_SESSION_COUNTRY + " = '" + escapeSqlLiteral(activeCountryCode) + "'");
+  if (CONFIG.ASSIGNMENT_SESSION_TOKEN) {
+    formData.append("token", CONFIG.ASSIGNMENT_SESSION_TOKEN);
+  }
+
+  navigator.sendBeacon(url, formData);
+});
 </script>
 
 </body>
