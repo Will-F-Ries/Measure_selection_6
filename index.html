@@ -552,9 +552,30 @@ header h1 {
 .summary-panel {
   flex: 1;
   min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: white;
+}
+
+.summary-panel-scroll {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 16px;
+}
+
+.summary-panel-footer {
+  flex-shrink: 0;
+  padding: 14px;
+  border-top: 1px solid #d0dce8;
   background: white;
+  display: flex;
+  justify-content: center;
+}
+
+.summary-panel-footer .confirm-button {
+  width: auto;
+  padding: 10px 28px;
 }
 
 .summary-group {
@@ -742,7 +763,7 @@ header h1 {
   <div class="assignment-dashboard-header">
     <div class="assignment-dashboard-title">Assignment workflow</div>
     <div class="assignment-dashboard-header-actions">
-      <button class="back-button" type="button" onclick="goBackToRefinement()">Back to selected measures</button>
+      <button class="back-button" id="back-to-refinement-button" type="button" onclick="goBackToRefinement()">Back to selected measures</button>
     </div>
   </div>
   <div id="assignment-tabs" class="assignment-tabs"></div>
@@ -750,7 +771,10 @@ header h1 {
     <div id="assignment-list-panel" class="assignment-list-panel"></div>
     <div id="assignment-tool-panel" class="assignment-tool-panel"></div>
   </div>
-  <div id="summary-panel" class="summary-panel hidden"></div>
+  <div id="summary-panel" class="summary-panel hidden">
+    <div id="summary-panel-scroll" class="summary-panel-scroll"></div>
+    <div id="summary-panel-footer" class="summary-panel-footer"></div>
+  </div>
 </div>
 
 <script>
@@ -1383,6 +1407,27 @@ async function initialise() {
   }
 }
 
+/* ------------------------------------------------------------------
+   REACT TO REACH_ID CHANGES WITHOUT A FULL PAGE RELOAD
+
+   The Embed widget's iframe stays alive while Experience Builder just
+   updates the URL query string in the background (no reload). Since
+   initialise() only runs once on load, we poll for reach_id changes
+   and re-run initialise() whenever it changes, so the tool (and the
+   active_workflow highlight) stays in sync with the selected reach.
+------------------------------------------------------------------ */
+
+var lastKnownReachId = getReachIdFromUrl();
+
+setInterval(function() {
+  var currentReachId = getReachIdFromUrl();
+
+  if (currentReachId !== lastKnownReachId) {
+    lastKnownReachId = currentReachId;
+    initialise();
+  }
+}, 1000);
+
 function prefillContextQuestions() {
   if (currentReachIsImpounded === true) {
     setRadioValue("context-impounded", "yes");
@@ -1605,17 +1650,7 @@ function updateProblemDisplay() {
    SELECTION LOGIC
 ------------------------------------------------------------------ */
 
-function setSuggestedMeasuresAsSelected() {
-  selected = {};
-
-  suggestedMeasureIds.forEach(function(id) {
-    var measure = getMeasureById(id);
-
-    if (measure) {
-      selected[id] = measure;
-    }
-  });
-}
+/* setSuggestedMeasuresAsSelected removed - superseded by applyExistingSelection() */
 
 function applyExistingSelection(existingMeasureIds) {
   var suggestedSet = {};
@@ -2428,7 +2463,7 @@ function buildGenericUpdateFeaturesErrorMessage(result, prefix) {
    REACH ASSESSMENT STATUS UPDATE FUNCTIONS
 ------------------------------------------------------------------ */
 
-async function updateReachAssessmentStatusForCurrentState(reachId, lastAssignmentGroup) {
+async function updateReachAssessmentStatusForCurrentState(reachId, lastAssignmentGroup, isFinalSubmission) {
   if (!reachId) { return null; }
   if (!isUrlConfigured(CONFIG.REACH_PROBLEM_LAYER_URL)) { return null; }
 
@@ -2444,7 +2479,12 @@ async function updateReachAssessmentStatusForCurrentState(reachId, lastAssignmen
 
   var counts = getAssignmentCountsForCurrentState();
   var now = Date.now();
-  var assessmentStatus = counts.pending > 0 ? CONFIG.ASSESSMENT_STATUS_ASSIGNMENT_PENDING : CONFIG.ASSESSMENT_STATUS_FULLY_ASSIGNED;
+  // FULLY_ASSIGNED is reserved for the explicit final submission on the summary
+  // page. Even once every group is technically assigned, the status stays at
+  // ASSIGNMENT_PENDING until the user consciously submits - this keeps the
+  // field meaningful as "has this reach really been signed off", not just
+  // "did the last checkbox get ticked".
+  var assessmentStatus = isFinalSubmission ? CONFIG.ASSESSMENT_STATUS_FULLY_ASSIGNED : CONFIG.ASSESSMENT_STATUS_ASSIGNMENT_PENDING;
   var objectIdFieldName = await getReachProblemObjectIdFieldName();
 
   var attributes = {};
@@ -3588,6 +3628,46 @@ function getAssignmentGroupSummary(group) {
   return summary;
 }
 
+/* ------------------------------------------------------------------
+   INLINE EDIT-TOOL INSTRUCTION HINTS
+
+   GROUP_EXTRA_EDIT_HINTS: extra sentence appended after the base
+   "please use the X edit tool..." instruction for specific groups.
+
+   GROUP_INSTRUCTION_COLORS: per-group accent color for the
+   assignment-measure-instruction box (border + tinted background),
+   so each editable measure type is visually distinct on the page.
+   Groups not listed here fall back to the original orange (#fdba74).
+------------------------------------------------------------------ */
+
+var GROUP_EXTRA_EDIT_HINTS = {
+  "Groyne Measures": "Existing groynes can be traced using satellite imagery as reference."
+};
+
+// Full replacement of the base instruction sentence for specific groups,
+// where the generic "use the X edit tool there" phrasing doesn't fit.
+var GROUP_INSTRUCTION_BASE_TEXT_OVERRIDES = {
+  "Dike Measures": 'Open the editor using the <strong>editor toolbar button</strong> at the bottom of the page, then use the editor to either select an existing dike to assign this measure to it, or draw a new dike.'
+};
+
+var GROUP_INSTRUCTION_COLORS = {
+  "Dike Measures": "#ce9260",
+  "Groyne Measures": "#ed8593",
+  "Ecological Restoration in the Reservior": "#d5c945",
+  "Riverbank Restoration": "#59b181",
+  "Sidearm Measures": "#7cb8f6"
+};
+
+// Darker text variants of GROUP_INSTRUCTION_COLORS, used for the instruction
+// text itself so it stays readable against the tinted background.
+var GROUP_INSTRUCTION_TEXT_COLORS = {
+  "Dike Measures": "#7a4a26",
+  "Groyne Measures": "#8f2f3d",
+  "Ecological Restoration in the Reservior": "#75690e",
+  "Riverbank Restoration": "#256b45",
+  "Sidearm Measures": "#1c5a94"
+};
+
 function openAssignmentGroup(group) {
   if (!group) { return; }
 
@@ -3618,7 +3698,16 @@ function openAssignmentGroup(group) {
 
       if (isPending && GROUPS_WITH_INLINE_EDIT_INSTRUCTION.indexOf(group) !== -1) {
         var toolLabel = getEditToolLabelForAssignmentGroup(group, record);
-        instructionHtml = '<div class="assignment-measure-instruction">Please use the ' + escapeHtml(toolLabel) + ' to assign this measure on the map.</div>';
+        var baseText = GROUP_INSTRUCTION_BASE_TEXT_OVERRIDES[group] ||
+          ('Open the editor using the <strong>editor toolbar button</strong> at the bottom of the page, then use the <strong>' + escapeHtml(toolLabel) + '</strong> there to assign this measure.');
+        var extraHint = GROUP_EXTRA_EDIT_HINTS[group] ? ' ' + escapeHtml(GROUP_EXTRA_EDIT_HINTS[group]) : '';
+        var hintColor = GROUP_INSTRUCTION_COLORS[group] || '#fdba74';
+        var hintTextColor = GROUP_INSTRUCTION_TEXT_COLORS[group] || '#9a3412';
+
+        instructionHtml =
+          '<div class="assignment-measure-instruction" style="border: 1px solid ' + hintColor + '; border-left: 6px solid ' + hintColor + '; background: ' + hintColor + '33; color: ' + hintTextColor + ';">' +
+            baseText + extraHint +
+          '</div>';
       }
 
       item.innerHTML =
@@ -3662,57 +3751,34 @@ function renderAssignmentToolPanel(group, records, summary, panel) {
     return record.assignment_status === CONFIG.ASSIGNMENT_STATUS_PENDING || record.assignment_status === CONFIG.ASSIGNMENT_STATUS_UNCLASSIFIED;
   });
 
-  if (pendingRecords.length === 0) {
-    var nextGroupForCompleted = findNextGroupInOrderAfter(group);
-    var isEverythingComplete = !nextGroupForCompleted && allAssignmentGroupsComplete();
-
-    var actionButtonHtml;
-    if (nextGroupForCompleted) {
-      actionButtonHtml = '<button class="confirm-button" onclick="goToGroup(\'' + escapeHtml(nextGroupForCompleted) + '\')">Next measure group</button>';
-    } else if (isEverythingComplete) {
-      actionButtonHtml = '<button class="confirm-button" onclick="showSummaryPanel()">View Summary</button>';
-    } else {
-      actionButtonHtml = '<button class="confirm-button" disabled>No more groups</button>';
-    }
-
+  if (allAssignmentGroupsComplete()) {
     panel.innerHTML =
       '<div class="tool-card">' +
-        '<div class="assignment-title">Group complete</div>' +
-        '<div class="tool-hint">All selected measures in this group are already assigned.</div>' +
-        '<div class="context-actions">' +
-          actionButtonHtml +
+        '<div class="context-actions" style="margin: 8px 0;">' +
+          '<button class="secondary-button" onclick="confirmActiveGroupAssignment()">Change selection</button>' +
+          '<button class="confirm-button" style="width: auto; padding: 8px 16px;" onclick="showSummaryPanel()">View Summary</button>' +
         '</div>' +
+        '<div class="tool-hint" style="margin-top: 8px; color: #166534;">All measure groups are assigned. Click <strong>View Summary</strong> to review everything and submit the final reach assessment.</div>' +
       '</div>';
     return;
   }
 
-  var nextGroup = findNextPendingAssignmentGroupAfter(group);
+  var hintText = pendingRecords.length > 0
+    ? "Once all measures above have been assigned on the map, confirm below."
+    : "All selected measures in this group are already assigned. Untick a measure above and confirm below to remove it, or use the tabs to continue with another group.";
 
   panel.innerHTML =
     '<div class="tool-card">' +
-      '<div class="assignment-title">' + escapeHtml(group) + '</div>' +
-      '<div class="tool-hint">Once all measures above have been assigned on the map, confirm below.</div>' +
-      '<div class="context-actions">' +
+      '<div class="tool-hint" style="margin-bottom: 8px;">' + hintText + '</div>' +
+      '<div class="context-actions" style="margin: 8px 0;">' +
         '<button class="confirm-button" onclick="confirmActiveGroupAssignment()">Confirm this group assignment</button>' +
       '</div>' +
-      '<div class="tool-hint">After confirming, this tool will automatically open the next pending assignment group: ' + escapeHtml(nextGroup || "none") + '.</div>' +
     '</div>';
 }
 
-function goToGroup(group) {
-  if (!group) { return; }
-  activeAssignmentGroup = group;
-  renderAssignmentDashboard();
-}
+/* goToGroup removed - was only used by the removed 'Next measure group' navigation */
 
-function findNextGroupInOrderAfter(group) {
-  var groups = getAssignmentGroupsInOrder();
-  var startIndex = groups.indexOf(group);
-  if (startIndex === -1 || groups.length <= 1) { return null; }
-
-  var nextIndex = startIndex + 1;
-  return nextIndex < groups.length ? groups[nextIndex] : null;
-}
+/* findNextGroupInOrderAfter removed - was only used by the removed 'Next measure group' navigation */
 
 async function confirmActiveGroupAssignment() {
   var group = activeAssignmentGroup;
@@ -3829,18 +3895,7 @@ function findNextPendingAssignmentGroup() {
   return null;
 }
 
-function findNextPendingAssignmentGroupAfter(group) {
-  var groups = getAssignmentGroupsInOrder();
-  var startIndex = groups.indexOf(group);
-  if (startIndex === -1) { return findNextPendingAssignmentGroup(); }
-
-  for (var offset = 1; offset <= groups.length; offset++) {
-    var next = groups[(startIndex + offset) % groups.length];
-    var summary = getAssignmentGroupSummary(next);
-    if (summary.pending > 0 || summary.unclassified > 0) { return next; }
-  }
-  return null;
-}
+/* findNextPendingAssignmentGroupAfter removed - was only used by the removed auto-jump hint text */
 
 function findFirstAssignmentGroup() {
   var groups = getAssignmentGroupsInOrder();
@@ -3899,7 +3954,9 @@ var GEOMETRY_LAYERS = {
 var GROUPS_WITH_INLINE_EDIT_INSTRUCTION = [
   "Dike Measures",
   "Groyne Measures",
-  "Sidearm Measures"
+  "Sidearm Measures",
+  "Ecological Restoration in the Reservior",
+  "Riverbank Restoration"
 ];
 
 async function getDrawnGeometryCountForGroup(group, reachId) {
@@ -3965,10 +4022,13 @@ async function showSummaryPanel() {
 
   document.getElementById("assignment-tabs").classList.add("hidden");
   document.getElementById("assignment-body").classList.add("hidden");
+  document.getElementById("back-to-refinement-button").classList.add("hidden");
   document.getElementById("summary-panel").classList.remove("hidden");
 
-  var panel = document.getElementById("summary-panel");
+  var panel = document.getElementById("summary-panel-scroll");
+  var footer = document.getElementById("summary-panel-footer");
   panel.innerHTML = '<div class="empty-state">Loading summary...</div>';
+  footer.innerHTML = "";
 
   var reachId = getReachIdFromUrl();
   var groupedRecords = getAssignedSummaryRecordsByGroup();
@@ -3979,6 +4039,12 @@ async function showSummaryPanel() {
   var totalAssignedMeasures = groups.reduce(function(total, group) {
     return total + groupedRecords[group].length;
   }, 0);
+
+  footer.innerHTML =
+    '<div style="display: flex; flex-direction: column; align-items: center; gap: 6px;">' +
+      '<button class="confirm-button" onclick="submitFinalReachAssessment()">Submit final reach assessment</button>' +
+      '<div class="tool-hint" style="margin: 0; text-align: center;">This is final. No further changes can be made afterward.</div>' +
+    '</div>';
 
   panel.innerHTML =
     '<div class="summary-header">' +
@@ -4107,6 +4173,32 @@ function hideSummaryPanel() {
   document.getElementById("summary-panel").classList.add("hidden");
   document.getElementById("assignment-tabs").classList.remove("hidden");
   document.getElementById("assignment-body").classList.remove("hidden");
+  document.getElementById("back-to-refinement-button").classList.remove("hidden");
+}
+
+async function submitFinalReachAssessment() {
+  var reachId = getReachIdFromUrl();
+
+  try {
+    await updateReachAssessmentStatusForCurrentState(reachId, null, true);
+    renderFinalizedReachState();
+  } catch (error) {
+    console.error(error);
+    setStatus("Could not submit final reach assessment: " + error.message, "error");
+  }
+}
+
+function renderFinalizedReachState() {
+  document.getElementById("back-to-refinement-button").classList.add("hidden");
+
+  var panel = document.getElementById("summary-panel-scroll");
+  panel.innerHTML =
+    '<div class="tool-card">' +
+      '<div class="assignment-title">Reach finalized</div>' +
+      '<div class="tool-hint">This reach has been finalized. Select the next reach from the list to start a new measure assignment.</div>' +
+    '</div>';
+
+  document.getElementById("summary-panel-footer").innerHTML = "";
 }
 
 /* ------------------------------------------------------------------
@@ -4290,17 +4382,7 @@ function getImpoundmentDisplayText() {
   return " | Impoundment status unknown";
 }
 
-function getImpoundmentStatusTextForStatus() {
-  if (currentReachIsImpounded === true) {
-    return " for an impounded reach";
-  }
-
-  if (currentReachIsImpounded === false) {
-    return "; impoundment-only measures were hidden";
-  }
-
-  return "; impoundment status was not available";
-}
+/* getImpoundmentStatusTextForStatus removed - unused, superseded by getImpoundmentDisplayText */
 
 function getPendingAssignmentSummaryTextFromRecords(records) {
   var counts = {};
@@ -4325,30 +4407,7 @@ function getPendingAssignmentSummaryTextFromRecords(records) {
   return " Pending assignment: " + parts.join(", ") + ".";
 }
 
-function getPendingAssignmentSummaryText(measureIds) {
-  var counts = {};
-
-  measureIds.forEach(function(id) {
-    var rule = getAssignmentRuleForMeasure(id);
-
-    if (!rule || isAutoAssignRule(rule)) { return; }
-
-    var group = cleanRuleValue(rule.assignment_group) || "unclassified";
-    counts[group] = (counts[group] || 0) + 1;
-  });
-
-  var groups = Object.keys(counts).sort();
-
-  if (groups.length === 0) {
-    return "";
-  }
-
-  var parts = groups.map(function(group) {
-    return counts[group] + " " + group;
-  });
-
-  return " Pending assignment: " + parts.join(", ") + ".";
-}
+/* getPendingAssignmentSummaryText removed - superseded by getPendingAssignmentSummaryTextFromRecords */
 
 function cleanRuleValue(value) {
   if (value === null || value === undefined) { return ""; }
